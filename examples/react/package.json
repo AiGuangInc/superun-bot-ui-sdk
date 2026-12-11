@@ -1,0 +1,29 @@
+{
+  "name": "bot-sdk-react-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@superun/bot": "workspace:*",
+    "react": "18.2.0",
+    "react-dom": "18.2.0",
+    "@radix-ui/react-slot": "1.2.3",
+    "class-variance-authority": "0.7.0",
+    "clsx": "2.0.0",
+    "tailwind-merge": "2.0.0"
+  },
+  "devDependencies": {
+    "vite": "5.3.1",
+    "@vitejs/plugin-react": "4.3.1",
+    "typescript": "5.0.4",
+    "@types/node": "20.0.0",
+    "@types/react": "18.2.79",
+    "@types/react-dom": "18.2.25",
+    "tailwindcss": "3.4.4",
+    "postcss": "8.4.38",
+    "autoprefixer": "10.4.19"
+  }
+}
