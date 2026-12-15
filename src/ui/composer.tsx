@@ -1,6 +1,8 @@
-import { useId, useRef, useState } from 'react';
+import { createContext, useContext, useId, useRef, useState } from 'react';
 import { useBrowserLayoutEffect } from './use-browser-layout-effect.js';
 import type { ReactNode } from 'react';
+import { getBotClipboardFiles } from '../core/text-attachments.js';
+import { stageFiles } from './draft.js';
 import type { BotSuggestion } from '../core/types.js';
 import { BotFileDropOverlay, useBotFileDropZone } from './file-drop.js';
 import { Icon } from './icons.js';
@@ -29,6 +31,9 @@ export interface BotComposerProps {
   footer?: ReactNode;
 }
 
+// Bound chats own the outer drop zone. Reuse its handler for paste without nesting drop targets.
+export const ChatFileHandler = createContext<BotComposerProps['onDropFiles']>(undefined);
+
 const suggestionIconName = {
   send: 'arrow',
   prefill: 'edit',
@@ -43,6 +48,9 @@ export function BotComposer({
 }: BotComposerProps) {
   const copy = uiLabels(labels);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const inheritedFiles = useContext(ChatFileHandler);
+  const onPasteFiles = onDropFiles ?? inheritedFiles;
+  const composing = useRef(false);
   const lock = useRef(false);
   const alive = useRef(true);
   const [pending, setPending] = useState(false);
@@ -128,6 +136,13 @@ export function BotComposer({
       </li>)}</ul>}
       <label className="bot-sr-only" htmlFor={id}>{copy.composer}</label>
       <textarea ref={textarea} id={id} value={value} placeholder={copy.placeholder} disabled={disabled} rows={2}
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
+        onPaste={event => {
+          if (event.defaultPrevented || disabled || busy || !onPasteFiles) return;
+          const files = getBotClipboardFiles(event.clipboardData, composing.current);
+          if (files.length && stageFiles(onPasteFiles, files) !== false) event.preventDefault();
+        }}
         onChange={event => onValueChange(event.target.value)} onKeyDown={event => {
           if (submitOnEnter && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
             event.preventDefault(); if (canSend) void perform(onSubmit);

@@ -1,6 +1,6 @@
 {
   "name": "@superun/bot",
-  "version": "1.0.0",
+  "version": "1.0.1-beta.0",
   "description": "Bot API client, React hooks and composable chat UI",
   "license": "Apache-2.0",
   "repository": {
@@ -10,7 +10,7 @@
   "publishConfig": {
     "registry": "https://registry.npmjs.org/",
     "access": "public",
-    "tag": "latest"
+    "tag": "beta"
   },
   "type": "module",
   "sideEffects": [

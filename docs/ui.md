@@ -188,6 +188,17 @@ import { BotAnchors, BotChat, botUIChinese } from '@superun/bot/ui';
 
 附件的 `ready` 状态必须附带原生 `BotAttachment`，例如 `{ file_id }`。未传入 `onPrepareAttachments` 时，`uploading`、`failed` 会阻止提交；传入 `onPrepareAttachments`（如 `useBotAttachments().prepareForSend`）时，附件上传中发送按钮仍可点击并进入 loading 态等待在途上传全部完成，全部就绪后自动携带附件发送，若任一附件失败则停在草稿态不发出。失败附件必须由宿主重试或移除。组件不会把文件自动改成 base64，也不把文件名当服务端 file ID。
 
+### 聊天长文本自动转附件
+
+将 `onDropFiles={files => queue.add(files)}`、`onPrepareAttachments={queue.prepareForSend}`、`attachments={queue.composerAttachments}` 和 `onAttachmentsSent={queue.markSent}` 接到同一个 `useBotAttachments` 队列。`BotChat`、`BotGroupChat` 和 `BotGroupMemberChat` 在粘贴和提交时都会处理长文本。
+
+- 一次粘贴达到 5,000 个 UTF-16 代码单元的非空白文本时，输入框保留已有草稿，新内容成为 UTF-8 的 `pasted.txt`。剪贴板带文件时优先取文件。输入法组字期间保留原生文本粘贴。
+- 点击发送或按回车时，达到同一阈值的正文作为附件排队，原文中的空格和换行保留。上传就绪后与其他附件一起提交一次。队列拒收时保留正文，上传失败时保留附件，交给用户重试或移除。请返回 `queue.add` 的结果，让输入框能识别队列拒收。
+- 文件上传使用宿主提供的上传器。没有附件处理器的输入框和程序直接调用的 `sendMessage` 保持原有文本语义。独立受控的 `BotComposer` 使用 `onDropFiles` 处理粘贴，提交由宿主的 `onSubmit` 处理。
+
+自定义输入框可从 `@superun/bot/core` 导入 `getBotClipboardFiles(clipboardData, composing)` 处理粘贴，用 `createBotTextAttachment(text)` 在提交前生成文件。返回空数组或 `undefined` 时保留原文本。用 `getBotAttachmentText(file)` 可取回当前生成文件的原文，供本地预览或还原到输入框。普通同名文件没有关联原文。
+
+
 Markdown 使用 [react-markdown](https://github.com/remarkjs/react-markdown) 和 [remark-gfm](https://github.com/remarkjs/remark-gfm)。默认跳过原始 HTML、保留解析器的 URL 过滤规则。宿主自定义渲染器时负责自身的内容与导航策略。流式 Markdown 允许未闭合内容逐步完善，不补造服务端文本；暂不提供代码语法高亮。
 
 ## 状态与交互

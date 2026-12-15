@@ -7,6 +7,7 @@ import { BotAnchors } from './anchors.js';
 import { profileAvatar } from './avatar.js';
 import { BotChatView } from './chat.js';
 import type { BotChatProps, BotRunningMember } from './chat.js';
+import { prepareChatDraft, readyChatDraft } from './draft.js';
 import { BotComposer } from './composer.js';
 import type { BotMessageRenderers } from './types.js';
 import { uiLabels } from './types.js';
@@ -103,6 +104,7 @@ function GroupChat({
   const [recipient, setRecipient] = useState('');
   const [dismissedTurnId, setDismissedTurnId] = useState<string | undefined>();
   const toBotId = memberBotIds?.includes(recipient) ? recipient : undefined;
+  const addFiles = onDropFiles ? (files: File[]) => onDropFiles(files, toBotId) : undefined;
   const composerContainer = useRef<HTMLDivElement>(null);
   const latestTurnId = group.messages[group.messages.length - 1]?.id;
   const visibleSuggestions = showSuggestions && !toBotId && !reply && latestTurnId && dismissedTurnId !== latestTurnId
@@ -150,7 +152,7 @@ function GroupChat({
     connection={group.connection}
     error={group.error ? (formatError?.(group.error) ?? (group.error.outcome === 'unknown' ? labels.requestUnknown : labels.requestFailed)) : undefined}
     onRetry={writeFailure ? undefined : group.retryConnection}
-    onDropFiles={onDropFiles ? files => onDropFiles(files, toBotId) : undefined}
+    onDropFiles={addFiles}
     dropDisabled={group.history !== 'ready' || group.sending}
     composer={<div ref={composerContainer}>
       {(reply || !!memberBotIds?.length) && <div className="bot-group-composer-context">
@@ -184,31 +186,23 @@ function GroupChat({
         onStop={selectedCanStop && toBotId ? () => stopBot(toBotId) : undefined}
         sending={group.sending} disabled={group.history !== 'ready'}
         onSubmit={async () => {
-          let sentIds: readonly string[];
-          let sentAttachments;
-          if (onPrepareAttachments) {
-            const prepared = await onPrepareAttachments();
-            if (prepared.status !== 'ready' || !composerContainer.current) return;
-            sentIds = prepared.ids;
-            sentAttachments = prepared.attachments;
-          } else {
-            const sent = attachments.filter(file => file.status === 'ready');
-            sentIds = sent.map(file => file.id);
-            sentAttachments = sent.map(file => file.attachment);
-          }
-          if (!draft.trim() && !sentAttachments.length) return;
+          const clearText = () => setDraft(current => current === draft ? '' : current);
+          const prepared = onPrepareAttachments
+            ? await prepareChatDraft(draft, addFiles, onPrepareAttachments, clearText)
+            : readyChatDraft(draft, attachments);
+          if (!prepared || !composerContainer.current || (!prepared.text.trim() && !prepared.attachments.length)) return;
           try {
             await group.sendMessage({
-              text: draft,
-              attachments: sentAttachments,
+              text: prepared.text,
+              attachments: prepared.attachments,
               ...(reply?.messageId && { reply_to_message_id: reply.messageId }),
               ...(toBotId && { to_bot_id: toBotId }),
             });
           } catch { return; }
           if (!composerContainer.current) return;
-          setDraft(current => current === draft ? '' : current);
+          if (prepared.text) clearText();
           setReply(current => current === reply ? undefined : current);
-          onAttachmentsSent?.(sentIds);
+          onAttachmentsSent?.(prepared.ids);
         }} />
     </div>}
   />;
@@ -223,6 +217,7 @@ function GroupMemberChat({
   const profile = botProfile ?? (botId ? botProfiles.get(botId) : undefined);
   const labels = uiLabels(viewProps.labels);
   const [draft, setDraft] = useState('');
+  const addFiles = onDropFiles ? (files: File[]) => onDropFiles(files, botId) : undefined;
   const composerContainer = useRef<HTMLDivElement>(null);
   const writeFailure = isGroupWriteFailure(group.error);
   const botStatus = botId ? group.botStatuses[botId] : undefined;
@@ -259,7 +254,7 @@ function GroupMemberChat({
     connection={group.connection}
     error={group.error ? (formatError?.(group.error) ?? (group.error.outcome === 'unknown' ? labels.requestUnknown : labels.requestFailed)) : undefined}
     onRetry={writeFailure ? undefined : group.retryConnection}
-    onDropFiles={onDropFiles ? files => onDropFiles(files, botId) : undefined}
+    onDropFiles={addFiles}
     dropDisabled={group.history !== 'ready' || group.sending || !botId}
     composer={<div ref={composerContainer}>
       <BotComposer value={draft} onValueChange={setDraft} labels={labels} footer={composerFooter} submitOnEnter={submitOnEnter}
@@ -268,29 +263,21 @@ function GroupMemberChat({
         onStop={canStop ? stopMember : undefined}
         sending={group.sending} disabled={group.history !== 'ready' || !botId}
         onSubmit={async () => {
-          let sentIds: readonly string[];
-          let sentAttachments;
-          if (onPrepareAttachments) {
-            const prepared = await onPrepareAttachments();
-            if (prepared.status !== 'ready' || !composerContainer.current) return;
-            sentIds = prepared.ids;
-            sentAttachments = prepared.attachments;
-          } else {
-            const sent = attachments.filter(file => file.status === 'ready');
-            sentIds = sent.map(file => file.id);
-            sentAttachments = sent.map(file => file.attachment);
-          }
-          if (!draft.trim() && !sentAttachments.length) return;
+          const clearText = () => setDraft(current => current === draft ? '' : current);
+          const prepared = onPrepareAttachments
+            ? await prepareChatDraft(draft, addFiles, onPrepareAttachments, clearText)
+            : readyChatDraft(draft, attachments);
+          if (!prepared || !composerContainer.current || (!prepared.text.trim() && !prepared.attachments.length)) return;
           try {
             await group.sendMessage({
-              text: draft,
-              attachments: sentAttachments,
+              text: prepared.text,
+              attachments: prepared.attachments,
               to_bot_id: botId,
             });
           } catch { return; }
           if (!composerContainer.current) return;
-          setDraft(current => current === draft ? '' : current);
-          onAttachmentsSent?.(sentIds);
+          if (prepared.text) clearText();
+          onAttachmentsSent?.(prepared.ids);
         }} />
     </div>}
   />;

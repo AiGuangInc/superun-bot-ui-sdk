@@ -15,7 +15,8 @@ import { useBotEvents, useBotProfiles } from '../react/index.js';
 import { downloadChatFile, openConnectorAuthorization } from './actions.js';
 import { BotAnchorContext, BotAnchors } from './anchors.js';
 import { BotAvatar, ConversationAvatar, profileAvatar } from './avatar.js';
-import { BotComposer } from './composer.js';
+import { prepareChatDraft, readyChatDraft } from './draft.js';
+import { BotComposer, ChatFileHandler } from './composer.js';
 import type { BotComposerProps } from './composer.js';
 import { BotFileDropOverlay, useBotFileDropZone } from './file-drop.js';
 import { BotMessageView } from './message.js';
@@ -490,7 +491,7 @@ function ChatView({ title, headerAvatar, description, headerActions, composer, o
     <div className="bot-chat-footer"><div className="bot-content-width">
       {connection === 'reconnecting' && <p className="bot-connection" role="status"><span className="bot-progress-dot" />{copy.reconnecting}</p>}
       {(error || connection === 'failed') && <div className="bot-notice" role="alert"><Icon name="alert" /><div>{error || copy.connectionFailed}</div>{onRetry && <button type="button" className="bot-quiet-button" onClick={onRetry}>{copy.retry}</button>}</div>}
-      {composer}
+      <ChatFileHandler.Provider value={dropDisabled ? undefined : onDropFiles}>{composer}</ChatFileHandler.Provider>
     </div></div>
   </section>;
 }
@@ -557,25 +558,18 @@ function Chat({ conversationId, attachments = [], onAttach, onDropFiles, onRemov
     },
     async onSubmit() {
       const submit = chat.sendMessage;
-      let sentIds: readonly string[];
-      let sentAttachments;
-      if (onPrepareAttachments) {
-        const prepared = await onPrepareAttachments();
-        if (prepared.status !== 'ready' || owner.current.command !== submit) return;
-        sentIds = prepared.ids;
-        sentAttachments = prepared.attachments;
-      } else {
-        const sent = attachments.filter(file => file.status === 'ready');
-        sentIds = sent.map(file => file.id);
-        sentAttachments = sent.map(file => file.attachment);
-      }
-      if (!text.trim() && !sentAttachments.length) return;
+      const clearText = () => setDraft(previous =>
+        previous.owner === submit && previous.text === text ? { owner: submit, text: '' } : previous);
+      const prepared = onPrepareAttachments
+        ? await prepareChatDraft(text, onDropFiles, onPrepareAttachments, clearText)
+        : readyChatDraft(text, attachments);
+      if (!prepared || owner.current.command !== submit || (!prepared.text.trim() && !prepared.attachments.length)) return;
       try {
-        await submit({ text, attachments: sentAttachments });
+        await submit({ text: prepared.text, attachments: prepared.attachments });
       } catch { return; } // The SDK snapshot reports the failure; preserve the current draft.
       if (owner.current.command !== submit) return;
-      setDraft(previous => previous.owner === submit && previous.text === text ? { owner: submit, text: '' } : previous);
-      onAttachmentsSent?.(sentIds);
+      if (prepared.text) clearText();
+      onAttachmentsSent?.(prepared.ids);
     },
     onStop: stopConversation,
     onAttach, onRemoveAttachment, attachments, allowSubmitWhileUploading: Boolean(onPrepareAttachments),

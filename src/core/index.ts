@@ -1,3 +1,4 @@
+export { createBotTextAttachment, getBotAttachmentText, getBotClipboardFiles } from './text-attachments.js';
 export { createBotAttachmentQueue, EMPTY_ATTACHMENT_QUEUE } from './attachments.js';
 export type {
   BotAttachmentAddOptions, BotAttachmentAddResult, BotAttachmentPrepareOptions, BotAttachmentPrepareResult,
