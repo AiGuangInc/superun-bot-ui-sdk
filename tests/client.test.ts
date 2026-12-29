@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  BotSdkError, createBotClient, getBotActivityState, isBotSubagentRunning, projectBotGroupMember, projectBotThreads,
+  BotSdkError, createBotClient, createMemoryBotCache, getBotActivityState, isBotSubagentRunning, projectBotGroupMember, projectBotThreads,
 } from '../src/core/index.js';
-import type { BotEvent } from '../src/core/index.js';
+import type { BotConversation, BotEvent, BotProfile } from '../src/core/index.js';
+import { MessageProjection } from '../src/core/projection.js';
 import { deferred, liveStream, stubTransport } from './fixtures.js';
 
 it('subscribes from ge_0 when an empty group gets its first message', async () => {
@@ -616,5 +617,266 @@ describe('native Bot session behavior', () => {
     });
     await expect(group.interrupt('leader')).rejects.toMatchObject({ operation: 'interrupt', outcome: 'rejected' });
     client.dispose();
+  });
+
+  it('streams multi-chunk bot.message_preview, suppresses suggestions, preserves cursor/cache, and replaces in-place on durable bot.message', async () => {
+    const first = liveStream(), second = liveStream();
+    const openBotStream = vi.fn().mockResolvedValueOnce(first.connection).mockResolvedValueOnce(second.connection);
+    const cache = createMemoryBotCache();
+    const feedKey = JSON.stringify(['conv', 'bot', 'bot-a', 'conv-stream', null]);
+
+    // Verify taskMode type support on BotConversation and BotProfile
+    const typedConv: BotConversation = { id: 'conv-stream', status: 'idle', task_mode: true, taskMode: true };
+    const typedProfile: BotProfile = { botId: 'bot-a', name: 'Task Runner', config: { avatar: null, taskMode: true } };
+    expect(typedConv.task_mode && typedProfile.config?.taskMode).toBe(true);
+
+    const client = createBotClient({
+      cache,
+      transport: stubTransport({
+        listBotEvents: vi.fn(async (_bot, _conv, opts) => opts?.after
+          ? { data: [] }
+          : {
+              data: [
+                {
+                  id: 'be_1',
+                  type: 'bot.message',
+                  message_id: 'msg_prev',
+                  content: [{ type: 'text', text: 'Ready.' }],
+                  suggestions: [{ label: 'Run report', action: 'send', text: 'Run report' }],
+                },
+              ],
+            }),
+        openBotStream,
+      }),
+      reconnect: { minDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+    });
+
+    const session = client.botConversation('bot-a', 'conv-stream');
+    const release = session.connect();
+    try {
+      await vi.waitFor(() => expect(first.connection.consume).toHaveBeenCalledOnce());
+      expect(session.getSnapshot().suggestions).toEqual([
+        { label: 'Run report', action: 'send', text: 'Run report' },
+      ]);
+
+      // Stream preview chunks (without SSE id, or even if transport passed one, transient events never move cursor)
+      first.emit({
+        type: 'bot.message_preview',
+        preview_id: 'toolu_1',
+        delta: 'Hello ',
+        status: 'streaming',
+        bot_id: 'bot-a',
+        conversation_id: 'conv-stream',
+      });
+      first.emit({
+        type: 'bot.message_preview',
+        preview_id: 'toolu_1',
+        delta: 'world!',
+        status: 'streaming',
+      });
+
+      expect(session.getSnapshot().messages).toMatchObject([
+        { id: 'msg_prev', complete: true },
+        {
+          id: 'preview:toolu_1',
+          role: 'assistant',
+          complete: false,
+          botId: 'bot-a',
+          conversationId: 'conv-stream',
+          parts: [{ type: 'text', text: 'Hello world!' }],
+        },
+      ]);
+      // Suggestions are suppressed while preview message is incomplete (even before sessionStatus transitions)
+      expect(session.getSnapshot().suggestions).toEqual([]);
+
+      // Another message arriving while preview is in-flight must NOT cause the durable replacement to jump slots
+      first.emit({
+        type: 'user.message',
+        message_id: 'msg_user_2',
+        content: [{ type: 'text', text: 'Quick note' }],
+      }, 'be_2');
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual([
+        'msg_prev',
+        'preview:toolu_1',
+        'msg_user_2',
+      ]);
+
+      // Authoritative durable bot.message replaces preview:toolu_1 in-place at index 1!
+      first.emit({
+        type: 'bot.message',
+        message_id: 'msg_final_1',
+        content: [{ type: 'text', text: 'Hello world!' }],
+        suggestions: [{ label: 'Export PDF', action: 'send', text: 'Export PDF' }],
+      }, 'be_3');
+
+      expect(session.getSnapshot().messages).toMatchObject([
+        { id: 'msg_prev', complete: true },
+        { id: 'msg_final_1', role: 'assistant', complete: true, parts: [{ type: 'text', text: 'Hello world!' }] },
+        { id: 'msg_user_2', role: 'user', complete: true },
+      ]);
+
+      // Flush cache and verify bot.message_preview was NEVER persisted to BotEventCache
+      await new Promise(resolve => setTimeout(resolve, 160));
+      const hydrated = await cache.hydrate(feedKey);
+      expect(hydrated?.tail.events.map(e => e.type)).toEqual(['bot.message', 'user.message', 'bot.message']);
+      expect(hydrated?.meta.newestCursor).toBe('be_3');
+
+      // Reconnect uses durable be_3 cursor
+      first.end();
+      await vi.waitFor(() => expect(second.connection.consume).toHaveBeenCalledOnce());
+      expect(openBotStream).toHaveBeenLastCalledWith('bot-a', 'conv-stream', expect.objectContaining({ lastEventId: 'be_3' }));
+    } finally {
+      release();
+      client.dispose();
+    }
+  });
+
+  it('removes aborted bot.message_preview immediately and does not advance be_ cursor', async () => {
+    const first = liveStream(), second = liveStream();
+    const openBotStream = vi.fn().mockResolvedValueOnce(first.connection).mockResolvedValueOnce(second.connection);
+    const client = createBotClient({
+      transport: stubTransport({
+        listBotEvents: vi.fn(async () => ({
+          data: [{ id: 'be_4', type: 'user.message', message_id: 'u_4', content: [{ type: 'text', text: 'Hi' }] }],
+        })),
+        openBotStream,
+      }),
+      reconnect: { minDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+    });
+    const session = client.botConversation('bot-a', 'conv-abort');
+    const release = session.connect();
+    try {
+      await vi.waitFor(() => expect(first.connection.consume).toHaveBeenCalledOnce());
+      first.emit({ type: 'bot.message_preview', preview_id: 'toolu_aborted', delta: 'Drafting...', status: 'streaming' });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['u_4', 'preview:toolu_aborted']);
+
+      first.emit({ type: 'bot.message_preview', preview_id: 'toolu_aborted', status: 'aborted' });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['u_4']);
+
+      // Reconnect cursor stays on be_4
+      first.end();
+      await vi.waitFor(() => expect(second.connection.consume).toHaveBeenCalledOnce());
+      expect(openBotStream).toHaveBeenLastCalledWith('bot-a', 'conv-abort', expect.objectContaining({ lastEventId: 'be_4' }));
+    } finally {
+      release();
+      client.dispose();
+    }
+  });
+
+  it('handles bot.session_status(idle) preview cleanup immediately when lastReplyEventId is null/seen and defers without flicker when durable bot.message trails behind', async () => {
+    const live = liveStream();
+    const client = createBotClient({
+      transport: stubTransport({
+        listBotEvents: vi.fn(async () => ({
+          data: [{ id: 'be_1', type: 'user.message', message_id: 'u_1', content: [{ type: 'text', text: 'Go' }] }],
+        })),
+        openBotStream: vi.fn(async () => live.connection),
+      }),
+    });
+    const session = client.botConversation('bot-a', 'conv-idle');
+    const release = session.connect();
+    try {
+      await vi.waitFor(() => expect(live.connection.consume).toHaveBeenCalledOnce());
+
+      // Case 1: send_message validation failed -> session goes idle with lastReplyEventId: null -> clears immediately
+      live.emit({ type: 'bot.session_status', status: 'running', conversation: { id: 'conv-idle' } });
+      live.emit({ type: 'bot.message_preview', preview_id: 'toolu_fail', delta: 'Invalid call...', status: 'streaming' });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['u_1', 'preview:toolu_fail']);
+
+      live.emit({
+        type: 'bot.session_status',
+        status: 'idle',
+        conversation: { id: 'conv-idle', lastReplyEventId: null },
+      });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['u_1']);
+
+      // Case 2: session goes idle with lastReplyEventId = 'be_2' BEFORE durable be_2 arrives on SSE -> NO flicker gap!
+      live.emit({ type: 'bot.session_status', status: 'running', conversation: { id: 'conv-idle' } });
+      live.emit({ type: 'bot.message_preview', preview_id: 'toolu_ok', delta: 'Final answer', status: 'streaming' });
+      live.emit({
+        type: 'bot.session_status',
+        status: 'idle',
+        stop_reason: { type: 'end_turn' },
+        conversation: { id: 'conv-idle', lastReplyEventId: 'be_2' },
+      });
+
+      // Preview stays mounted with complete: false while waiting for be_2 (no empty-chat flash!)
+      expect(session.getSnapshot().sessionStatus).toBe('idle');
+      expect(session.getSnapshot().messages).toMatchObject([
+        { id: 'u_1' },
+        { id: 'preview:toolu_ok', complete: false, parts: [{ type: 'text', text: 'Final answer' }] },
+      ]);
+      expect(session.getSnapshot().suggestions).toEqual([]);
+
+      // Now durable be_2 arrives -> replaces preview:toolu_ok cleanly in-place and exposes suggestions
+      live.emit({
+        type: 'bot.message',
+        message_id: 'msg_2',
+        content: [{ type: 'text', text: 'Final answer' }],
+        suggestions: [{ label: 'Next', action: 'send', text: 'Next' }],
+      }, 'be_2');
+
+      expect(session.getSnapshot().messages).toMatchObject([
+        { id: 'u_1' },
+        { id: 'msg_2', complete: true, parts: [{ type: 'text', text: 'Final answer' }] },
+      ]);
+      expect(session.getSnapshot().suggestions).toEqual([
+        { label: 'Next', action: 'send', text: 'Next' },
+      ]);
+    } finally {
+      release();
+      client.dispose();
+    }
+  });
+
+  it('removes incomplete bot.message_preview on user.interrupt and session.interrupt(), and cleans orphaned previews on reconnect', async () => {
+    // 1. Direct MessageProjection user.interrupt clears preview bubbles (unlike raw agent.message partials)
+    const proj = new MessageProjection();
+    proj.apply({ type: 'bot.message_preview', preview_id: 'p_int', delta: 'Half sentence', status: 'streaming' });
+    expect(proj.hasPreviews()).toBe(true);
+    expect(proj.snapshot()).toHaveLength(1);
+    proj.apply({ type: 'user.interrupt' });
+    expect(proj.hasPreviews()).toBe(false);
+    expect(proj.snapshot()).toEqual([]);
+
+    // 2. Live botConversation clears preview on user.interrupt SSE event, session.interrupt(), and stream drop reconnect
+    const first = liveStream(), second = liveStream();
+    const openBotStream = vi.fn().mockResolvedValueOnce(first.connection).mockResolvedValueOnce(second.connection);
+    const interrupt = vi.fn(async () => ({ data: [{ id: 'ev_raw_int', type: 'user.interrupt' }] }));
+    const client = createBotClient({
+      transport: stubTransport({
+        listBotEvents: vi.fn(async () => ({ data: [] })),
+        openBotStream,
+        interrupt,
+      }),
+      reconnect: { minDelayMs: 0, maxDelayMs: 0, jitter: 0 },
+    });
+    const session = client.botConversation('bot-a', 'conv-int');
+    const release = session.connect();
+    try {
+      await vi.waitFor(() => expect(first.connection.consume).toHaveBeenCalledOnce());
+
+      // (a) session.interrupt() clears active preview immediately without polluting be_ cursor
+      first.emit({ type: 'bot.message_preview', preview_id: 'p_1', delta: 'Working...', status: 'streaming' });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['preview:p_1']);
+      await session.interrupt();
+      expect(session.getSnapshot().messages).toEqual([]);
+
+      // (b) user.interrupt frame on stream clears active preview
+      first.emit({ type: 'bot.message_preview', preview_id: 'p_2', delta: 'More...', status: 'streaming' });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['preview:p_2']);
+      first.emit({ type: 'user.interrupt' });
+      expect(session.getSnapshot().messages).toEqual([]);
+
+      // (c) Orphaned preview from a dropped stream is cleared after reconnect syncHistory finds no durable message
+      first.emit({ type: 'bot.message_preview', preview_id: 'p_orphan', delta: 'Dropped mid-flight...', status: 'streaming' });
+      expect(session.getSnapshot().messages.map(m => m.id)).toEqual(['preview:p_orphan']);
+      first.end();
+      await vi.waitFor(() => expect(second.connection.consume).toHaveBeenCalledOnce());
+      expect(session.getSnapshot().messages).toEqual([]);
+    } finally {
+      release();
+      client.dispose();
+    }
   });
 });

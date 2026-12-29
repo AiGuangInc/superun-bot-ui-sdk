@@ -67,7 +67,7 @@ export function MessageHistory() {
         </button>
       )}
       {chat.messages.map(message => (
-        <article key={message.id} data-role={message.role}>
+        <article key={message.renderKey ?? message.id} data-role={message.role}>
           <BotMessageContent message={message} labels={botUIChinese} />
         </article>
       ))}
@@ -76,6 +76,7 @@ export function MessageHistory() {
 }
 ```
 
+- **流式打字机与零闪烁收口**　列表项请使用 `key={message.renderKey ?? message.id}`。流式生成期间临时预览消息的 `id` 为 `preview:<preview_id>`（`complete: false`），正式 `bot.message` 到达后 `id` 变为 `msg_…`（`complete: true`），但 `renderKey` 保持不变，React 会原地复用同一 DOM 节点而不触发整行卸载重挂载。在 `.bot-ui` 作用域内挂载 `BotMessageContent` 即可自动获得 60fps 自适应打字机追帧与流式闪烁光标（详见 [UI 流式回复与打字机效果](ui.md#流式回复与打字机效果)）。
 - **发送和停止**　用 `sendMessage(text)` 提交消息，成功后再清空草稿。用户主动停止时调用 `interrupt()`。如果操作结果未知，保留草稿并[核对服务端记录](core.md#错误与重试)。
 - **连接与执行**　`connection` 描述连接，`history` 描述历史加载，`sessionStatus` 和 `stopReason` 描述服务端执行。字段含义见[状态与事件](core.md#状态与事件)。
 - **聊天与原生事件**　`useBotConversation()` 提供用户消息、主 Agent 投递的消息、提问和连接器卡片。需要工具或子 Agent 的原始事件时，使用 `useConversationEvents({ conversationId, onEvent })` 订阅对应会话。

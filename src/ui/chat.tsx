@@ -284,7 +284,7 @@ function MessageList({
   const renderMessage = (message: BotMessage) => {
     const senderId = message.role === 'assistant' ? message.senderBotId ?? message.botId : undefined;
     const senderProfile = threads && !memberItems ? (senderId ? botProfiles?.get(senderId) : undefined) : resolvedProfile;
-    return <BotMessageView key={message.id} message={message} labels={copy} senderProfile={senderProfile}
+    return <BotMessageView key={message.renderKey ?? message.id} message={message} labels={copy} senderProfile={senderProfile}
       senderName={threads && !memberItems && senderId ? botName(senderId) : undefined}
       recipientName={threads && !memberItems && message.toBotId ? botName(message.toBotId) : undefined}
       onReply={onReply} {...renderers} />;

@@ -176,4 +176,72 @@ describe('Bot message suggestions projection and UI chips', () => {
     view.unmount();
     client.dispose();
   });
+
+  it('renders live bot.message_preview chunks in BotChat and reconciles in-place with durable bot.message', async () => {
+    const live = liveStream();
+    const client = createBotClient({
+      transport: stubTransport({
+        openBotStream: async () => live.connection,
+        listBotEvents: async () => ({
+          data: [
+            {
+              id: 'be_1',
+              type: 'user.message',
+              message_id: 'u_1',
+              content: [{ type: 'text', text: '总结报告' }],
+            },
+          ],
+        }),
+        listConversations: async () => ({ data: [{ id: 'c_preview', task_mode: true }] }),
+      }),
+    });
+
+    const view = render(
+      <BotProvider client={client} botId="bot-1">
+        <BotChat conversationId="c_preview" labels={botUIChinese} />
+      </BotProvider>,
+    );
+
+    await view.findByText('总结报告');
+
+    act(() => {
+      live.emit({ type: 'bot.session_status', status: 'running', conversation: { id: 'c_preview', task_mode: true } });
+      live.emit({ type: 'bot.message_preview', preview_id: 'toolu_9', delta: '第一段：', status: 'streaming' });
+    });
+    expect(view.getByText('第一段：')).toBeTruthy();
+
+    act(() => {
+      live.emit({ type: 'bot.message_preview', preview_id: 'toolu_9', delta: '核心结论已生成。', status: 'streaming' });
+    });
+    expect(view.getByText('第一段：核心结论已生成。')).toBeTruthy();
+    expect(view.queryByRole('group', { name: '推荐下一步' })).toBeNull();
+
+    // Session transitions to idle slightly before durable bot.message arrives -> preview remains visible without flicker
+    act(() => {
+      live.emit({
+        type: 'bot.session_status',
+        status: 'idle',
+        conversation: { id: 'c_preview', task_mode: true, lastReplyEventId: 'be_2' },
+      });
+    });
+    expect(view.getByText('第一段：核心结论已生成。')).toBeTruthy();
+
+    // Durable bot.message arrives -> replaces preview cleanly (single bubble, no duplicate) and reveals suggestions
+    act(() => {
+      live.emit(
+        {
+          type: 'bot.message',
+          message_id: 'm_final',
+          content: [{ type: 'text', text: '第一段：核心结论已生成。' }],
+          suggestions: [{ label: '导出归档', action: 'send', text: '导出归档' }],
+        },
+        'be_2',
+      );
+    });
+    expect(view.getAllByText('第一段：核心结论已生成。')).toHaveLength(1);
+    expect(view.getByText('导出归档')).toBeTruthy();
+
+    view.unmount();
+    client.dispose();
+  });
 });

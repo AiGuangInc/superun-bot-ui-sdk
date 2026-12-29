@@ -62,7 +62,7 @@ export function PrivateChat({ botId, userId, runtimeUrl }: Props) {
 }
 ```
 
-`BotChat` 自动打开默认会话。要打开指定历史，传入 `conversationId`。
+`BotChat` 自动打开默认会话，默认通过 `/bot-stream` SSE 实时呈现流式打字机回复与闪烁光标，并在完整消息落库时原地无闪烁收口，无需额外开启流式开关。要打开指定历史，传入 `conversationId`。
 
 ### 群聊与 Thread
 
@@ -81,7 +81,7 @@ import { BotGroupChat, botUIChinese } from '@superun/bot/ui';
 | 你想做什么 | 从这里开始 |
 | --- | --- |
 | 为登录用户签发令牌、管理 Bot 和群权限 | [鉴权与本地联调](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/auth.md) |
-| 改主题、替换气泡或单独使用输入框 | [UI 组件与主题](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/ui.md) |
+| 改主题、流式打字机气泡或单独使用输入框 | [UI 组件与主题](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/ui.md) |
 | 复用已有界面、切换会话或监听原生事件 | [React Hooks](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/react.md) |
 | 在 Node.js 或其他框架中收发消息、上传附件 | [TypeScript Core](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/core.md) |
 | 排查断线、历史缺失或发送结果未知 | [状态与事件](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/core.md#状态与事件) · [错误与重试](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/core.md#错误与重试) |

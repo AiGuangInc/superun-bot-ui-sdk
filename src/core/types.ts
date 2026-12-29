@@ -18,6 +18,8 @@ export interface BotEvent {
   active_count?: number;
   subagents?: BotSubagentInfo[];
   message_id?: string;
+  preview_id?: string;
+  delta?: unknown;
   reply_to_message_id?: string | null;
   group_id?: string;
   bot_id?: string;
@@ -50,6 +52,8 @@ export interface BotConversation {
   status?: string;
   is_default?: boolean;
   workbench?: boolean;
+  task_mode?: boolean;
+  taskMode?: boolean;
   subagent_status?: string;
   subagents?: BotSubagentInfo[];
   [key: string]: unknown;
@@ -150,7 +154,7 @@ export interface BotProfile {
   botId: string;
   name?: string | null;
   avatar?: BotAvatarConfig | null;
-  config?: { avatar?: BotAvatarConfig | null } | null;
+  config?: { avatar?: BotAvatarConfig | null; taskMode?: boolean } | null;
 }
 
 export interface BotIdentitySelection {
@@ -418,6 +422,8 @@ export type BotMessagePart =
 
 export interface BotMessage {
   id: string;
+  /** Stable React reconciliation key across preview -> durable message handoff. */
+  renderKey?: string;
   role: 'user' | 'assistant';
   parts: readonly BotMessagePart[];
   complete: boolean;

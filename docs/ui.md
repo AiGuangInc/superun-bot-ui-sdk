@@ -1,6 +1,6 @@
 # Bot UI 组件与设计规范
 
-[返回首页](../README.md) · [直接接入](#直接接入) · [组件组合](#自由组合) · [主题变量](#主题变量) · [宿主能力](#宿主能力) · [React Hooks](react.md)
+[返回首页](../README.md) · [直接接入](#直接接入) · [流式打字机](#流式回复与打字机效果) · [组件组合](#自由组合) · [主题变量](#主题变量) · [宿主能力](#宿主能力) · [React Hooks](react.md)
 
 UI 是现有 core → React Hooks 之上的展示层。默认使用中性色，支持浅色和深色主题。宿主可以替换主题和渲染器。可运行的 `examples/react` 包含私聊、群聊、组件状态和接入规范。
 
@@ -73,6 +73,15 @@ import '@superun/bot/ui/styles.css';
 `onFinishConnector` 和 `onSubmitConnectorSecrets` 可返回服务端状态。`pending`、`verification_failed` 及 `reason`（`verification_code_required`、`login_code_rejected`）会在卡片内显示指引，轮询中的静默检查不提示等待。写入结果未知时提示「尚未确认操作结果」，不自动重发。`BotChat` 与 `BotGroupChat` 已自动接好这些处理器；宿主自定义气泡时用 `BotMessageContent` 传入同名属性即可。设备码复制默认使用 `navigator.clipboard`，可用 `onCopyConnectorCode` 替换。
 
 `BotChat` 默认展示用户消息、主 Agent 投递的消息、提问和连接器卡片。打开时定位到最新消息，向上翻或点击「加载更早消息」时补一页。使用 `useConversationEvents({ onEvent })` 可让宿主订阅原生事件，再用受控组件展示工具调用或子 Agent。
+
+### 流式回复与打字机效果
+
+`BotChat`、`BotMessageList`、`BotMessageView` 与 `BotMessageContent` 默认开启流式打字机效果，无需额外开关：
+
+- **60fps 自适应追帧与闪烁光标**：当 `/bot-stream` 推送 `bot.message_preview` 增量帧时，`BotMessageContent` 内置的自适应平滑器按剩余待展示字数在 `requestAnimationFrame` 中平滑推进文本，并在未完成段落末尾挂载 `data-streaming="true"` 闪烁光标；正式 `bot.message` 落库后平滑补齐尾字并自动移除光标，不会在消息收口瞬间产生空白节点或气泡跳变。
+- **自定义气泡与自定义文本渲染**：宿主用 `useBotConversation()` 自绘气泡列表时，外层节点必须使用 `key={message.renderKey ?? message.id}`，使 `preview:<preview_id>` 到 `msg_…` 的切换保持同一组件实例。若宿主传入自定义 `renderText={(text, viewMessage) => ...}`，回调收到的 `text` 已完成 60fps 打字机平滑，且在尾字追平前 `viewMessage.complete` 保持为 `false`，宿主可据此绑定自己的流式光标样式。
+- **无障碍与减少动态效果**：系统开启 `prefers-reduced-motion: reduce` 时，SDK 自动关闭逐帧延迟与光标闪烁动画，收到增量后立即渲染最新文本。
+- **同源反向代理要求**：若浏览器通过应用同源代理转发 `/bot-stream` SSE，代理层必须关闭响应缓冲与压缩缓冲（例如向上游透传 `Accept-Encoding: identity`，并返回 `X-Accel-Buffering: no`、`Cache-Control: no-cache`），否则增量帧会被网关或代理攒到整轮结束才一次性吐出。
 
 ### 群聊和 Bot 头像
 

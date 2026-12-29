@@ -107,28 +107,38 @@ export function createDesignClient(options?: { cache?: boolean }) {
     },
     sendMessage: async (_bot, _id, message) => {
       const turn = ++seq;
+      const previewId = `preview_${turn}`;
       const user: BotEvent = { id: `be_${turn}`, message_id: `msg_user_${turn}`, type: 'user.message', content: [{ type: 'text', text: message.text }, ...(message.attachments ?? []).map(() => ({ type: 'document', title: '本地示例附件' }))] };
       emit(user);
       running = true;
-      emit({ id: `running-${turn}`, type: 'session.status_running' });
       emit(statusEvent());
-      emit({ type: 'event_start', event: { id: `answer-${turn}`, type: 'agent.message' } });
-      const answer = '这是本地交互样例的回复。\n\n生成完成后会发送完整消息。你可以在处理时点击**停止**，也可以向上阅读历史。\n\n实际接入时，界面组件保持一致，只需把样例 transport 换成现有的 HTTP transport。';
+      const answer = '这是 **实时流式打字机效果**（`bot.message_preview`）的本地交互样例回复。\n\n- 服务端在生成 `send_message` 工具参数时，会通过 SSE 逐帧增量推送文本分片，前端实时逐字渲染并展示打字光标。\n- 生成完成后，落库的 `bot.message` 会按 `preview_id` **原位无闪烁接管**同一条气泡，不会整段突然蹦出，也不会出现双气泡闪烁。\n- 你也可以切换到 **「真实私聊」**，在本地 `.env.local` 配置参数后连接真实 Bot 对话。';
       let position = 0;
       const tick = () => {
         if (!running) return;
-        const chunk = answer.slice(position, position + 5);
+        const step = position % 17 === 0 ? 4 : 2;
+        const chunk = answer.slice(position, position + step);
         position += chunk.length;
-        emit({ type: 'event_delta', event_id: `answer-${turn}`, delta: { content: { text: chunk } } });
-        if (position < answer.length) timer = setTimeout(tick, 110);
+        emit({ type: 'bot.message_preview', preview_id: previewId, delta: chunk, status: 'streaming' });
+        if (position < answer.length) timer = setTimeout(tick, 38);
         else {
-          emit({ id: `be_${++seq}`, message_id: `msg_answer_${turn}`, type: 'bot.message', content: [{ type: 'text', text: answer }] });
+          const finalBeId = `be_${++seq}`;
+          emit({
+            id: finalBeId,
+            message_id: `msg_answer_${turn}`,
+            preview_id: previewId,
+            type: 'bot.message',
+            content: [{ type: 'text', text: answer }],
+            suggestions: [
+              { label: '再试一段长代码流式输出', action: 'send', text: '再试一段长代码流式输出' },
+              { label: '切换到真实私聊体验', action: 'prefill', text: '请分三点介绍一下你的能力' },
+            ],
+          });
           running = false;
-          emit({ id: `idle-${turn}`, type: 'session.status_idle' });
-          emit(statusEvent());
+          emit({ ...statusEvent(), conversation: { id: 'design-conversation', lastReplyEventId: finalBeId } });
         }
       };
-      timer = setTimeout(tick, 450);
+      timer = setTimeout(tick, 220);
       return { data: [user] };
     },
     interrupt: async (botId, conversationId, options) => {
@@ -201,11 +211,35 @@ export function createDesignClient(options?: { cache?: boolean }) {
         emitGroup(groupEvent(groupHistory.length + 1, botId, '已同步整理好的补充要点。', peerId, botId, delegatedId));
         emitGroupStatus(peerId, 'idle');
       }, 950));
-      scheduled.push(setTimeout(() => {
-        emitGroup(groupEvent(groupHistory.length + 1, botId, '收到，我已经结合团队协作结果跟进这个话题。', botId, undefined, event.message_id));
-        emitGroupStatus(botId, 'idle');
-        groupTimers.delete(botId);
-      }, 1450));
+      const finalText = '收到，我已经结合团队协作结果跟进这个话题，并将关键行动项同步到了试运行排期表中。';
+      const groupPreviewId = `grp_preview_${Date.now()}`;
+      let pos = 0;
+      const streamFinal = () => {
+        const chunk = finalText.slice(pos, pos + 2);
+        pos += chunk.length;
+        for (const sink of groupSinks) {
+          sink({
+            type: 'bot.message_preview',
+            preview_id: groupPreviewId,
+            delta: chunk,
+            status: 'streaming',
+            group_id: designGroupId,
+            bot_id: botId,
+            conversation_id: `design-${botId}`,
+            sender_bot_id: botId,
+            reply_to_message_id: event.message_id,
+          });
+        }
+        if (pos < finalText.length) {
+          scheduled.push(setTimeout(streamFinal, 38));
+        } else {
+          const doneEv = { ...groupEvent(groupHistory.length + 1, botId, finalText, botId, undefined, event.message_id), preview_id: groupPreviewId };
+          emitGroup(doneEv);
+          emitGroupStatus(botId, 'idle');
+          groupTimers.delete(botId);
+        }
+      };
+      scheduled.push(setTimeout(streamFinal, 1250));
       groupTimers.set(botId, scheduled);
       return { data: [{ ...event, id: 'be_1' }], message_id: event.message_id!, conversation_id: event.conversation_id!, delivery_status: 'accepted' };
     },

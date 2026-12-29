@@ -736,13 +736,86 @@ export interface BotMessageViewProps extends BotMessageRenderers {
   onReply?: (message: BotMessage) => void;
 }
 
+function shouldBypassTypewriterSmoothing(): boolean {
+  if (typeof window === 'undefined' || typeof requestAnimationFrame !== 'function') return true;
+  if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent)) return true;
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return true;
+  return false;
+}
+
+function useStreamingTypewriter(targetText: string, active: boolean): { text: string; typing: boolean } {
+  const bypass = shouldBypassTypewriterSmoothing();
+  const [displayedLen, setDisplayedLen] = useState(() => (bypass || !active ? targetText.length : 0));
+  const everStreamedRef = useRef(active);
+  if (active) everStreamedRef.current = true;
+
+  useEffect(() => {
+    if (bypass || !everStreamedRef.current) {
+      if (displayedLen !== targetText.length) setDisplayedLen(targetText.length);
+      return;
+    }
+    if (displayedLen > targetText.length) {
+      setDisplayedLen(targetText.length);
+      return;
+    }
+    if (displayedLen === targetText.length) return;
+
+    const frame = requestAnimationFrame(() => {
+      setDisplayedLen(current => {
+        if (current >= targetText.length) return targetText.length;
+        const backlog = targetText.length - current;
+        const step = active
+          ? Math.max(1, Math.ceil(backlog / 6))
+          : Math.max(2, Math.ceil(backlog / 4));
+        return Math.min(targetText.length, current + step);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [active, bypass, displayedLen, targetText]);
+
+  if (bypass || !everStreamedRef.current) {
+    return { text: targetText, typing: active };
+  }
+  const safeLen = Math.min(displayedLen, targetText.length);
+  return {
+    text: safeLen >= targetText.length ? targetText : targetText.slice(0, safeLen),
+    typing: active || safeLen < targetText.length,
+  };
+}
+
+function AssistantStreamingMarkdown({
+  text, active, isLastTextPart, components, labels, onCopy, renderText, message,
+}: {
+  text: string;
+  active: boolean;
+  isLastTextPart: boolean;
+  components?: BotMessageRenderers['markdownComponents'];
+  labels: ReturnType<typeof uiLabels>;
+  onCopy?: BotMessageRenderers['onCopy'];
+  renderText?: BotMessageRenderers['renderText'];
+  message: BotMessage;
+}) {
+  const smoothed = useStreamingTypewriter(text, active);
+  if (renderText) {
+    const viewMessage = smoothed.typing && message.complete ? { ...message, complete: false } : message;
+    return <>{renderText(smoothed.text, viewMessage)}</>;
+  }
+  return <BotMarkdown
+    text={smoothed.text}
+    streaming={smoothed.typing && isLastTextPart}
+    components={components}
+    labels={labels}
+    onCopy={onCopy}
+  />;
+}
+
 export function BotMessageView({ message, labels, senderProfile, senderName, recipientName, onReply, onCopy, ...renderers }: BotMessageViewProps) {
   const copy = uiLabels(labels);
   const text = message.parts.filter(part => part.type === 'text').map(part => part.text).join('\n');
   const isToolOnly = !senderName && message.parts.length > 0 && message.parts.every(part => part.type === 'tool' || part.type === 'connector');
   const canCopy = onCopy && message.role === 'assistant' && message.complete && text;
   const canReply = onReply && message.messageId;
-  return <article className={`bot-message bot-message--${message.role}${isToolOnly ? ' bot-message--activity' : ''}`} data-message-id={message.id} aria-label={senderName || (message.role === 'user' ? copy.you : copy.assistant)}>
+  return <article className={`bot-message bot-message--${message.role}${isToolOnly ? ' bot-message--activity' : ''}`} data-message-id={message.id} data-streaming={!message.complete ? 'true' : undefined} aria-label={senderName || (message.role === 'user' ? copy.you : copy.assistant)}>
     {message.role === 'assistant' && !isToolOnly && <BotAvatar className="bot-avatar" appearance={profileAvatar(senderProfile)} />}
     <div className="bot-message-body">
       {(senderName || recipientName) && <div className="bot-message-attribution">
@@ -762,10 +835,32 @@ export function BotMessageContent({ message, labels, renderText, renderQuestionR
   renderConnector, onAuthorizeConnector, onFinishConnector, onLoadConnectorAction, onSubmitConnectorSecrets, onCopyConnectorCode,
   onDownloadFile, peekMediaPreview, onLoadMediaPreview, onOpenMediaUrl, onAnswerQuestion, markdownComponents, onCopy }: BotMessageRenderers & Pick<BotMessageViewProps, 'message' | 'labels'>) {
   const copy = uiLabels(labels);
+  let lastTextPartIndex = -1;
+  for (let i = message.parts.length - 1; i >= 0; i--) {
+    if (message.parts[i]?.type === 'text') {
+      lastTextPartIndex = i;
+      break;
+    }
+  }
   return <>{message.parts.map((part, index) => {
-        if (part.type === 'text' && renderText) return <Fragment key={index}>{renderText(part.text, message)}</Fragment>;
-        if (part.type === 'text') return message.role === 'user' ? <div className="bot-user-text" key={index}>{part.text}</div>
-          : <BotMarkdown key={index} text={part.text} components={markdownComponents} labels={copy} onCopy={onCopy} />;
+        if (part.type === 'text' && message.role === 'user') {
+          return renderText
+            ? <Fragment key={index}>{renderText(part.text, message)}</Fragment>
+            : <div className="bot-user-text" key={index}>{part.text}</div>;
+        }
+        if (part.type === 'text') {
+          return <AssistantStreamingMarkdown
+            key={index}
+            text={part.text}
+            active={!message.complete}
+            isLastTextPart={index === lastTextPartIndex}
+            components={markdownComponents}
+            labels={copy}
+            onCopy={onCopy}
+            renderText={renderText}
+            message={message}
+          />;
+        }
         if (part.type === 'tool') return <div key={part.toolCallId}>{renderTool ? renderTool(part) : <BotToolCall part={part} labels={copy} />}</div>;
         if (part.type === 'question') {
           const record = renderQuestionRecord?.(part, message);

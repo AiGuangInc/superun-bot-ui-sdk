@@ -609,3 +609,29 @@
 .bot-ui .bot-suggestion-dismiss {
   flex: none;
 }
+
+.bot-ui .bot-markdown[data-streaming='true'] > p:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > ul:last-child > li:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > ol:last-child > li:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > h1:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > h2:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > h3:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > h4:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > blockquote:last-child > p:last-child::after,
+.bot-ui .bot-markdown[data-streaming='true'] > .bot-codeblock:last-child pre code::after,
+.bot-ui .bot-markdown[data-streaming='true']:empty::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-inline-start: 2px;
+  vertical-align: -0.16em;
+  border-radius: 1px;
+  background: var(--bot-text);
+  animation: bot-caret-blink 0.9s steps(2, jump-none) infinite;
+}
+
+@keyframes bot-caret-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}

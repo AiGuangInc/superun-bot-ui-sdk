@@ -116,7 +116,8 @@ await chat.sendMessage({
 
 上述接口使用 GET。可通过 `onEvent(listener)` 观察所选流中的原始事件，调用它返回的函数取消监听。原生流会透传未知事件，SDK 不额外永久保存一份完整事件列表。
 
-实时的 `event_start` 和 `event_delta` 按消息 ID 组成临时文本。持久消息到达后替换临时文本，晚到的增量不会重复追加。工具结果按原生调用 ID 关联并保留线程归属。收到 `user.interrupt` 时，未完成的消息收尾，待完成的工具标为 `interrupted`。晚到的正式工具结果仍会更新展示状态。
+- **私聊流式预览（`/bot-stream`）**　服务端默认推送 `bot.message_preview` 增量帧（携带 `preview_id`、`delta` 与 `status: 'streaming' | 'aborted'`）。SDK 按 `preview_id` 累积生成 `complete: false` 的流式消息，并写入稳定的 `message.renderKey`（`preview:<preview_id>`）；当携带相同 `preview_id` 的持久 `bot.message` 到达时原地替换为正式消息（`complete: true`）并保留同一 `renderKey`，供 UI 层零闪烁衔接；收到 `status: 'aborted'`、`user.interrupt` 或断线重连时自动丢弃未落库的临时预览。`bot.message_preview` 无持久事件 ID，不会推进 `be_…` / `ge_…` 游标，也不会写入本地持久化缓存。
+- **原生执行流（`/events/stream`）**　实时的 `event_start` 和 `event_delta` 按消息 ID 组成临时文本。持久消息到达后替换临时文本，晚到的增量不会重复追加。工具结果按原生调用 ID 关联并保留线程归属。收到 `user.interrupt` 时，未完成的消息收尾，待完成的工具标为 `interrupted`。晚到的正式工具结果仍会更新展示状态。
 
 ### 历史分页和断线恢复
 

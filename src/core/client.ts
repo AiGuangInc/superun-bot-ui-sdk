@@ -129,7 +129,11 @@ const LIVE_CACHE_FLUSH_MS = 120;
 const CHAT_TYPES = new Set([
   'user.message', 'bot.message', 'bot.connector', 'bot.question',
 ]);
-const TRANSIENT_TYPES = new Set(['event_start', 'event_delta', 'event_stop']);
+const TRANSIENT_TYPES = new Set(['event_start', 'event_delta', 'event_stop', 'bot.message_preview']);
+
+function parseBeSeq(id: string | undefined): bigint | undefined {
+  return typeof id === 'string' && /^be_\d+$/.test(id) ? BigInt(id.slice(3)) : undefined;
+}
 
 interface EventFeed {
   readonly feedKey: string;
@@ -175,6 +179,7 @@ class EventFeedClient {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private cacheQueue: Promise<void> = Promise.resolve();
   private olderFetchInFlight: Promise<BotEvent[] | null> | null = null;
+  private clearPreviewsAtCursor: string | null = null;
 
   constructor(
     private readonly options: BotClientOptions,
@@ -769,10 +774,17 @@ class EventFeedClient {
         }
         if (!initialGroup) await this.syncHistory(ctl.signal);
         if (!active()) return;
+        this.clearPreviewsAtCursor = null;
+        const clearedStalePreviews = this.projection.clearPreviews();
         caughtUp = true;
         this.networkSynced = true;
         connectedAt = Date.now();
-        this.update({ history: 'ready', connection: 'connected', error: null });
+        this.update({
+          history: 'ready',
+          connection: 'connected',
+          error: null,
+          ...(!this.windowState && clearedStalePreviews ? { messages: this.projection.snapshot() } : {}),
+        });
         this.startBackfill(ctl.signal);
         await connection.consume((event, id) => { if (active()) this.emit(event, id, true); });
       } catch (cause) {
@@ -899,6 +911,7 @@ class EventFeedClient {
     this.olderPage = null;
     this.visitedOlderPages.clear();
     this.projection = new MessageProjection();
+    this.clearPreviewsAtCursor = null;
     this.seen.clear();
     this.checkpoint = undefined;
     this.historyInitialized = false;
@@ -911,10 +924,25 @@ class EventFeedClient {
     await this.syncHistory(signal);
   }
 
+  private hasReachedBeCursor(targetId: string): boolean {
+    if (this.seen.has(targetId)) return true;
+    const seq = parseBeSeq(targetId);
+    const currentSeq = this.checkpoint ? parseBeSeq(this.checkpoint.id) : undefined;
+    return seq !== undefined && currentSeq !== undefined && currentSeq >= seq;
+  }
+
+  protected clearActivePreviews(): void {
+    this.clearPreviewsAtCursor = null;
+    const cleared = this.projection.clearPreviews();
+    if (!this.windowState && cleared) {
+      this.update({ messages: this.projection.snapshot() });
+    }
+  }
+
   private accept(input: BotEvent, sseId?: string, advance = false): BotEvent | undefined {
     const transient = TRANSIENT_TYPES.has(input.type);
     const prefix = this.feed.cursorPrefix;
-    if (prefix === 'be_' && (!CHAT_TYPES.has(input.type) ||
+    if (prefix === 'be_' && input.type !== 'bot.message_preview' && (!CHAT_TYPES.has(input.type) ||
         (input.type === 'user.message' && typeof input.message_id !== 'string'))) return;
     const id = input.id ?? (!transient ? sseId : undefined);
     if (!transient && id) {
@@ -933,14 +961,43 @@ class EventFeedClient {
   }
 
   private emit(input: BotEvent, sseId?: string, advance = false, skipLiveCacheFlush = false): BotEvent | undefined {
+    if (this.feed.cursorPrefix === 'be_' && input.type === 'user.interrupt') {
+      this.clearPreviewsAtCursor = null;
+      const changed = this.projection.apply(input);
+      if (!this.windowState && changed) {
+        this.update({ messages: this.projection.snapshot() });
+      }
+      return;
+    }
     if (this.feed.cursorPrefix === 'be_' && input.type === 'bot.session_status') {
       if (typeof input.status !== 'string') return;
       const conversation = input.conversation as BotConversation | undefined;
       const current = conversation?.id === this.feed.conversationId ? conversation : this.snapshot.conversation;
+      let cleared = false;
+      if (input.status === 'terminated') {
+        this.clearPreviewsAtCursor = null;
+        cleared = this.projection.clearPreviews();
+      } else if (input.status === 'idle') {
+        const rawLastReplyId =
+          (conversation as Record<string, unknown> | undefined)?.lastReplyEventId ??
+          (conversation as Record<string, unknown> | undefined)?.last_reply_event_id ??
+          (input as Record<string, unknown>).lastReplyEventId ??
+          (input as Record<string, unknown>).last_reply_event_id;
+        const lastReplyId = typeof rawLastReplyId === 'string' && rawLastReplyId ? rawLastReplyId : null;
+        if (!lastReplyId || this.hasReachedBeCursor(lastReplyId)) {
+          this.clearPreviewsAtCursor = null;
+          cleared = this.projection.clearPreviews();
+        } else {
+          this.clearPreviewsAtCursor = this.projection.hasPreviews() ? lastReplyId : null;
+        }
+      } else if (input.status === 'running' || input.status === 'rescheduling') {
+        this.clearPreviewsAtCursor = null;
+      }
       this.update({
         sessionStatus: input.status,
         stopReason: input.stop_reason ?? undefined,
         ...(input.status === 'terminated' ? { subagentStatus: 'idle', subagents: EMPTY_SUBAGENTS } : {}),
+        ...(!this.windowState && cleared ? { messages: this.projection.snapshot() } : {}),
         conversation: current && { ...current, status: input.status },
       });
       return;
@@ -1010,6 +1067,11 @@ class EventFeedClient {
     const event = this.accept(input, sseId, advance);
     if (!event) return;
     const changed = this.projects(event) && this.projection.apply(event);
+    let clearedDeferredPreviews = false;
+    if (this.clearPreviewsAtCursor && this.hasReachedBeCursor(this.clearPreviewsAtCursor)) {
+      this.clearPreviewsAtCursor = null;
+      clearedDeferredPreviews = this.projection.clearPreviews();
+    }
     let windowChanged = false;
     if (this.windowState) {
       if (event.type === 'user.message' && typeof event.question_id === 'string' && event.question_id) {
@@ -1021,7 +1083,7 @@ class EventFeedClient {
     }
     const patch: Partial<ConversationSnapshot> = this.windowState
       ? (windowChanged ? { messages: this.windowState.projection.snapshot() } : {})
-      : (changed ? { messages: this.projection.snapshot() } : {});
+      : ((changed || clearedDeferredPreviews) ? { messages: this.projection.snapshot() } : {});
 
     if (this.options.cache && !skipLiveCacheFlush) {
       const liveAnchor = extractUserAnchor(event);
@@ -1075,7 +1137,7 @@ class EventFeedClient {
   }
 
   private projects(event: BotEvent) {
-    return this.feed.cursorPrefix !== 'ge_' || CHAT_TYPES.has(event.type);
+    return this.feed.cursorPrefix !== 'ge_' || CHAT_TYPES.has(event.type) || event.type === 'bot.message_preview';
   }
 
   private update(patch: Partial<ConversationSnapshot>) {
@@ -1157,6 +1219,7 @@ export class BotConversationClient extends EventFeedClient {
   interrupt = async (options?: RequestOptions): Promise<void> => {
     await this.write('interrupt', () =>
       this.clientOptions.transport.interrupt(this.botId, this.conversationId, this.scoped(options)), !this.botFeed);
+    if (this.botFeed) this.clearActivePreviews();
   };
 
   archive = async (options?: RequestOptions): Promise<BotArchivedConversation> => {

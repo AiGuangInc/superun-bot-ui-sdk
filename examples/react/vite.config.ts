@@ -120,7 +120,7 @@ export function createExampleConfig(hostHeaders?: (env: Record<string, string>) 
             target: gateway,
             changeOrigin: true,
             rewrite: path => '/bot-runtime' + path.slice('/bot-api'.length),
-            headers: extraHeaders,
+            headers: { 'Accept-Encoding': 'identity', ...extraHeaders },
           },
         } : undefined,
       },

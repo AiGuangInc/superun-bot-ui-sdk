@@ -70,10 +70,23 @@ export class MessageProjection {
   private skipped = new Set<string>();
   private cardRevisions = new Map<string, bigint>();
   private results = new Map<string, BotEvent>();
+  private previewKeys = new Map<string, string>();
 
   snapshot(): readonly BotMessage[] { return [...this.messages.values()]; }
 
   isStreaming(id: string): boolean { return this.messages.get(id)?.complete === false; }
+
+  hasPreviews(): boolean { return this.previewKeys.size > 0; }
+
+  clearPreviews(): boolean {
+    if (this.previewKeys.size === 0) return false;
+    let changed = false;
+    for (const msgId of this.previewKeys.values()) {
+      changed = this.messages.delete(msgId) || changed;
+    }
+    this.previewKeys.clear();
+    return changed;
+  }
 
   seedAnswered(questionIds: readonly string[]): void {
     for (const id of questionIds) {
@@ -100,9 +113,15 @@ export class MessageProjection {
 
   prepend(events: readonly BotEvent[]): boolean {
     const previousIds = new Set(this.messages.keys());
+    const savedPreviews = this.previewKeys;
+    this.previewKeys = new Map();
     let changed = false;
-    for (const event of events) {
-      if (event.type !== 'user.interrupt') changed = this.apply(event) || changed;
+    try {
+      for (const event of events) {
+        if (event.type !== 'user.interrupt') changed = this.apply(event) || changed;
+      }
+    } finally {
+      this.previewKeys = savedPreviews;
     }
     if (!changed) return false;
     const older: [string, BotMessage][] = [];
@@ -114,7 +133,7 @@ export class MessageProjection {
 
   apply(event: BotEvent): boolean {
     if (event.type === 'user.interrupt') {
-      let changed = false;
+      let changed = this.clearPreviews();
       for (const [id, message] of this.messages) {
         if (message.complete) continue;
         this.messages.set(id, { ...message, complete: true, parts: message.parts.map(part =>
@@ -123,6 +142,35 @@ export class MessageProjection {
         changed = true;
       }
       return changed;
+    }
+    if (event.type === 'bot.message_preview') {
+      const previewId = typeof event.preview_id === 'string' ? event.preview_id : '';
+      if (!previewId) return false;
+      const msgId = `preview:${previewId}`;
+      if (event.status === 'aborted') {
+        this.previewKeys.delete(previewId);
+        return this.messages.delete(msgId);
+      }
+      const deltaText = typeof event.delta === 'string' ? event.delta : '';
+      if ((event.status !== undefined && event.status !== 'streaming') || !deltaText) return false;
+      const previous = this.messages.get(msgId);
+      const prevText = (previous?.parts ?? []).filter(p => p.type === 'text').map(p => p.text).join('');
+      this.previewKeys.set(previewId, msgId);
+      this.messages.set(msgId, {
+        id: msgId,
+        renderKey: msgId,
+        role: 'assistant',
+        complete: false,
+        ...(previous?.botId ? { botId: previous.botId } : {}),
+        ...(previous?.conversationId ? { conversationId: previous.conversationId } : {}),
+        ...(previous?.groupId ? { groupId: previous.groupId } : {}),
+        ...messageScope(event),
+        ...(typeof event.sender_bot_id === 'string' ? { senderBotId: event.sender_bot_id } : previous?.senderBotId ? { senderBotId: previous.senderBotId } : {}),
+        ...(typeof event.reply_to_message_id === 'string' ? { replyToMessageId: event.reply_to_message_id } : previous?.replyToMessageId ? { replyToMessageId: previous.replyToMessageId } : {}),
+        parts: [{ type: 'text', text: prevText + deltaText }],
+        ...(event.session_thread_id ? { threadId: event.session_thread_id } : previous?.threadId ? { threadId: previous.threadId } : {}),
+      });
+      return true;
     }
     if (event.type === 'event_start') {
       const started = event.event as BotEvent | undefined;
@@ -202,7 +250,38 @@ export class MessageProjection {
     }
     if (event.id && ['user.message', 'bot.message', 'agent.message'].includes(event.type)) {
       const message = this.message(event, true);
-      this.messages.set(message.id, message);
+      if (event.type === 'bot.message' && !event.to_bot_id && !this.messages.has(message.id) && this.previewKeys.size > 0) {
+        let targetPreviewId: string | undefined;
+        let targetMsgId: string | undefined;
+        if (typeof event.preview_id === 'string' && this.previewKeys.has(event.preview_id)) {
+          targetPreviewId = event.preview_id;
+          targetMsgId = this.previewKeys.get(event.preview_id);
+        } else {
+          const oldest = this.previewKeys.entries().next().value;
+          if (oldest) {
+            [targetPreviewId, targetMsgId] = oldest;
+          }
+        }
+        if (targetPreviewId !== undefined && targetMsgId !== undefined) {
+          this.previewKeys.delete(targetPreviewId);
+          const replaced = new Map<string, BotMessage>();
+          let inserted = false;
+          for (const [k, v] of this.messages) {
+            if (k === targetMsgId) {
+              replaced.set(message.id, { ...message, renderKey: v.renderKey ?? targetMsgId });
+              inserted = true;
+            } else {
+              replaced.set(k, v);
+            }
+          }
+          if (!inserted) replaced.set(message.id, { ...message, renderKey: targetMsgId });
+          this.messages = replaced;
+        } else {
+          this.messages.set(message.id, message);
+        }
+      } else {
+        this.messages.set(message.id, message);
+      }
       if (event.type === 'user.message' && message.questionId) {
         this.answered.add(message.questionId);
         if (message.questionSkipped) this.skipped.add(message.questionId);

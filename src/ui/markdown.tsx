@@ -27,12 +27,13 @@ export function CopyButton({ text, onCopy, labels }: { text: string; onCopy: Bot
 
 export interface BotMarkdownProps {
   text: string;
+  streaming?: boolean;
   components?: Components;
   onCopy?: BotCopyHandler;
   labels?: Partial<BotUILabels>;
 }
 
-export function BotMarkdown({ text, components, onCopy, labels }: BotMarkdownProps) {
+export function BotMarkdown({ text, streaming, components, onCopy, labels }: BotMarkdownProps) {
   const copy = uiLabels(labels);
   const defaults = useMemo<Components>(() => ({
     pre({ children }) {
@@ -48,5 +49,5 @@ export function BotMarkdown({ text, components, onCopy, labels }: BotMarkdownPro
     table({ node: _node, ...props }) { return <div className="bot-table-scroll" tabIndex={0}><table {...props} /></div>; },
     img({ node: _node, ...props }) { return <img {...props} loading="lazy" />; },
   }), [onCopy, copy.code, copy.copy, copy.copied, copy.copyFailed]);
-  return <div className="bot-markdown"><Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...defaults, ...components }}>{text}</Markdown></div>;
+  return <div className="bot-markdown" data-streaming={streaming ? 'true' : undefined}><Markdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...defaults, ...components }}>{text}</Markdown></div>;
 }
