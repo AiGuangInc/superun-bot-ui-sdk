@@ -963,7 +963,10 @@ class EventFeedClient {
 
   private liveConnectorTarget(event: BotEvent) {
     const { botId, conversationId, groupId } = this.feed;
-    if (botId && conversationId) return { botId, conversationId, groupId };
+    if (botId && conversationId) {
+      const feed = this.feed.cursorPrefix !== 'be_' ? 'raw' as const : groupId ? 'bot' as const : undefined;
+      return { botId, conversationId, groupId, ...(feed && { feed }) };
+    }
     if (groupId && event.group_id === groupId && typeof event.bot_id === 'string' &&
         typeof event.conversation_id === 'string') {
       return { botId: event.bot_id, conversationId: event.conversation_id, groupId };

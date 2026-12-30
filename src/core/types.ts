@@ -366,7 +366,7 @@ export interface BotEventConnection {
 
 export interface BotConnectorCard {
   /** Supplied by the live stream, never by history or cached actions. */
-  liveTarget?: { botId: string; conversationId: string; groupId?: string };
+  liveTarget?: { botId: string; conversationId: string; groupId?: string; feed?: 'raw' | 'bot' };
   id: string;
   key: string;
   status: string;

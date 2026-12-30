@@ -77,7 +77,9 @@ SDK 用当前用户的登录态向项目 Supabase Auth 确认授权。Superun �
 
 ### 聊天中按需授权
 
-给已有的 `BotProvider` 传入使用当前用户登录态、支持 `auth.oauth` 的 Supabase 客户端。沿用已有的临时令牌接口和聊天组件。
+给已有的 `BotProvider` 传入当前项目的 `projectSessionId` 和已登录用户的 Supabase 客户端。客户端需要支持 `auth.oauth`，也可以使用下方的公开配置和令牌读取函数。
+
+`projectSessionId` 取自宿主项目配置，即应用 MCP 标识 `superun:<projectSessionId>` 中的项目 ID。请勿从聊天卡片或授权跳转中读取它。多个项目可能共用 Supabase Auth 地址，因此 SDK 还会核对项目 ID。缺少项目 ID 时，组件保留手动卡片。
 
 ```tsx
 <BotProvider
@@ -86,13 +88,15 @@ SDK 用当前用户的登录态向项目 Supabase Auth 确认授权。Superun �
   baseUrl={runtimeUrl}
   identity={{ externalId: userId }}
   getTemporaryToken={getTemporaryToken}
-  superunAuth={{ mode: 'silent', supabase }}
+  superunAuth={{ mode: 'silent', projectSessionId, supabase }}
 >
   <BotChat />
 </BotProvider>
 ```
 
-私聊和群聊共用这个配置。SDK 只处理实时收到的 Superun 应用授权卡片，沿用卡片原有的授权动作。历史记录和其他连接器保持手动操作。浏览器需要允许跨域读取授权跳转的最终地址。SDK 校验当前页面的同源同意页或当前项目对应的 Superun 托管同意页。未登录、项目不匹配或跳转受阻时，仍显示手动授权卡片。
+私聊和群聊共用这个配置。SDK 只处理实时收到的 Superun 应用授权卡片，沿用卡片原有的授权动作。`pending` 只查询原授权结果，`applying` 在对应会话空闲后确认挂载。历史记录和其他连接器保持手动操作。切换登录用户时，请按示例用 `key={userId}` 重建 Provider，避免沿用上一位用户的 Bot 身份。
+
+浏览器需要允许跨域读取授权跳转的最终地址。SDK 校验当前页面的同源同意页或当前项目对应的 Superun 托管同意页。未登录、项目不匹配或跳转受阻时，仍显示手动授权卡片。
 
 ### 创建 Identity 后立即授权
 
@@ -108,9 +112,11 @@ const result = await project.ensureSuperunAuthorization({ botId, identityId, sup
 
 SDK 使用普通 Identity 临时令牌查询已有授权，有效时直接返回。首次授权成功返回 `{ status: 'connected', vaultId }`。返回 `authorization_required` 时，可让用户在聊天中手动授权。访问群内成员时同时传入 `groupId` 和成员的 `botId`。项目密钥只保存在服务端，`identityId` 应由后端根据当前用户确定。
 
-使用已绑定 Identity 的 `client` 时，直接调用 `client.ensureSuperunAuthorization({ botId, projectSessionId, supabase })`。`projectSessionId` 是 Superun 项目标识，与聊天会话无关。服务端可以从项目密钥推导该值。若多个项目共用同一个 Supabase Auth 地址，请在 `superunAuth` 或接口参数中显式指定它。
+使用已绑定 Identity 的 `client` 时，直接调用 `client.ensureSuperunAuthorization({ botId, projectSessionId, supabase })`。使用 `SUPERUN_PAT` 的后端可以省略项目 ID。显式传入的项目 ID 须与密钥所属项目一致。
 
-两个入口也可以将 `supabase` 替换为以下对象。只提供项目公开配置和当前用户的访问令牌读取函数，沿用应用自己的登录态管理。
+同一个 transport 实例会合并同一 Identity、登录账号、Bot、群和项目的并发首次授权。请在同一应用内复用该实例。不同浏览器标签页和不同服务进程之间不会共享进行中的请求。
+
+两个入口也可以将 `supabase` 替换为以下对象。只提供项目公开配置和当前用户的访问令牌读取函数，沿用应用自己的登录态管理。可选的 `supabase.fetch` 只接收向项目 Auth 发出的带凭证请求。授权跳转和平台回调使用全局 `fetch`，不携带网页登录凭证。
 
 ```ts
 const supabase = {

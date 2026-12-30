@@ -1,4 +1,4 @@
-import { authorizeSuperun, projectSessionFromKey } from './superun-auth.js';
+import { createSuperunAuthorizer, projectSessionFromKey } from './superun-auth.js';
 import type { SuperunAuthorizationOptions, SuperunAuthorizationResult } from './superun-auth.js';
 import { BotSdkError } from './errors.js';
 import { createDesktopView, type DesktopAccessResponse, type DesktopControlResponse } from './desktop.js';
@@ -90,10 +90,14 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
     else form.append('file', file, filename);
     return form;
   }
-  async function request(path: string, operation: string, method: string, opts?: BotGroupSendOptions, body?: unknown, binary = false) {
-    const headers = new Headers(typeof options.headers === 'function' ? await options.headers() : options.headers);
+  const readHeaders = async () => new Headers(typeof options.headers === 'function' ? await options.headers() : options.headers);
+  async function request(
+    path: string, operation: string, method: string, opts?: BotGroupSendOptions, body?: unknown, binary = false,
+    scopedHeaders?: Headers,
+  ) {
+    const headers = scopedHeaders ? new Headers(scopedHeaders) : await readHeaders();
     if (opts?.idempotencyKey !== undefined) headers.set('Idempotency-Key', opts.idempotencyKey);
-    if (identity) {
+    if (identity && !scopedHeaders) {
       headers.set('X-Bot-External-Id', encodeURIComponent(identity.externalId));
       if (identity.applicationId == null) {
         headers.delete('X-Bot-Application-Id');
@@ -109,7 +113,7 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
     let response: Response;
     try {
       response = await fetcher(base + path, {
-        method, headers, signal: opts?.signal, credentials: options.credentials,
+        method, headers, signal: opts?.signal, credentials: scopedHeaders ? 'omit' : options.credentials,
         cache: 'no-store', ...(body === undefined ? {} : { body: form ? body : JSON.stringify(body) }),
       });
     } catch (cause) {
@@ -148,9 +152,11 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
     if (operation === 'stream') throw new BotSdkError('The Bot API did not return an event stream', { operation, status: response.status });
     return envelope ? p.data : payload;
   }
-  async function json<T>(path: string, operation: string, method: string, opts?: BotGroupSendOptions, body?: unknown): Promise<T> {
-    return await request(path, operation, method, opts, body) as T;
+  function jsonRequests(headers?: Headers) {
+    return async <T>(path: string, operation: string, method: string, opts?: BotGroupSendOptions, body?: unknown) =>
+      await request(path, operation, method, opts, body, false, headers) as T;
   }
+  const json = jsonRequests();
   function queryString(params: URLSearchParams, groupId?: string): string {
     if (groupId !== undefined) params.set('group_id', groupId);
     const query = params.toString();
@@ -195,6 +201,38 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
         throw error;
       }
     }
+  function issueIdentityKey(id: string, opts?: IssueIdentityKeyOptions, send = json) {
+    const additions = opts?.botIds || opts?.groupIds ? { botIds: opts.botIds, groupIds: opts.groupIds } : undefined;
+    return send<BotIdentityKey>(`${identityPath(id)}/keys`, 'issueIdentityKey', 'POST', opts, additions);
+  }
+
+  // Reuse exactly the same connector routes with either the current or an exchanged Identity.
+  function connectorRequests(send: typeof json) {
+    const cards: Pick<BotTransport, 'getConnectorCardAction' | 'finishConnectorCardAction'> = {
+      getConnectorCardAction: (id, cid, cardId, actionId, opts) =>
+        send(conversation(id, cid) + '/connector-cards/' + segment(cardId) + '/action' +
+          queryString(new URLSearchParams({ action_id: actionId }), opts?.groupId), 'getConnectorCardAction', 'GET', opts),
+      finishConnectorCardAction: (id, cid, cardId, actionId, cancel, opts) =>
+        send(conversation(id, cid) + '/connector-cards/' + segment(cardId) + '/action' + groupQuery(opts),
+          'finishConnectorCardAction', 'POST', opts, {
+            actionId, cancel,
+            ...(!cancel && opts?.verificationCode?.trim() ? { verificationCode: opts.verificationCode.trim() } : {}),
+          }),
+    };
+    return {
+      ...cards,
+      authorizeConnector: (botId: string, cid: string | undefined, key: string, opts?: ConversationRequestOptions) =>
+        send<{ authorization: BotConnectorAuthorization }>(`${connector(botId, cid, key)}/authorize` + groupQuery(opts),
+          'authorizeConnector', 'POST', opts),
+      completeConnectorAuthorization: (botId: string, cid: string | undefined, attemptToken: string, opts?: ConversationRequestOptions) =>
+        send<BotConnectorStatus>(`${grantPath(botId, cid)}/oauth-result` + groupQuery(opts),
+          'completeConnectorAuthorization', 'POST', opts, { attemptToken }),
+      getConnectorStatus: (botId: string, cid: string | undefined, key: string, opts?: ConversationRequestOptions) =>
+        send<BotConnectorStatus>(connector(botId, cid, key) + groupQuery(opts), 'getConnectorStatus', 'GET', opts),
+    };
+  }
+  const connectors = connectorRequests(json);
+  const authorize = createSuperunAuthorizer();
   const conversations: BotTransport = {
     prepare: (id, opts) => json(bot(id) + '/prepare', 'prepare', 'POST', opts, {}),
     listConversations: (id, opts) => json(bot(id) + '/conversations' + eventQuery(opts), 'listConversations', 'GET', opts),
@@ -211,15 +249,6 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
     sendMessage: (id, cid, message, opts) => events(conversation(id, cid) + '/messages' + groupQuery(opts), 'sendMessage', 'POST', opts, message),
     downloadConversationFile: async (id, cid, fid, opts) =>
       await request(conversation(id, cid) + '/files/' + segment(fid) + '/content' + groupQuery(opts), 'downloadConversationFile', 'GET', opts, undefined, true) as Blob,
-    getConnectorCardAction: (id, cid, cardId, actionId, opts) =>
-      json(conversation(id, cid) + '/connector-cards/' + segment(cardId) + '/action' +
-        queryString(new URLSearchParams({ action_id: actionId }), opts?.groupId), 'getConnectorCardAction', 'GET', opts),
-    finishConnectorCardAction: (id, cid, cardId, actionId, cancel, opts) =>
-      json(conversation(id, cid) + '/connector-cards/' + segment(cardId) + '/action' + groupQuery(opts),
-        'finishConnectorCardAction', 'POST', opts, {
-          actionId, cancel,
-          ...(!cancel && opts?.verificationCode?.trim() ? { verificationCode: opts.verificationCode.trim() } : {}),
-        }),
     submitConnectorCardSecrets: (id, cid, cardId, actionId, secrets, opts) =>
       json(conversation(id, cid) + '/connector-cards/' + segment(cardId) + '/secrets' + groupQuery(opts),
         'submitConnectorCardSecrets', 'POST', opts, { actionId, secrets: { ...secrets } }),
@@ -281,21 +310,23 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
   }
   const transport = {
     ...conversations,
+    ...connectors,
+    issueIdentityKey: (id: string, opts?: IssueIdentityKeyOptions) => issueIdentityKey(id, opts),
     async ensureSuperunAuthorization(input: SuperunAuthorizationOptions): Promise<SuperunAuthorizationResult> {
-      // Only the identity exchange uses the project key. A browser transport is already scoped.
-      if (!input.identityId) return authorizeSuperun(transport, input);
-      const headers = new Headers(typeof options.headers === 'function' ? await options.headers() : options.headers);
-      const projectSessionId = input.projectSessionId ?? projectSessionFromKey(headers.get('Authorization'));
-      if (!projectSessionId && !input.connectorKey) return { status: 'authorization_required', reason: 'project_required' };
-      const issuer = createBotHttpTransport({ ...options, headers });
-      const token = await issuer.issueIdentityKey(input.identityId, { signal: input.signal });
-      if (!token.key?.startsWith('bot_ik_') || token.identityId !== input.identityId) {
-        throw new BotSdkError('Invalid temporary key', { operation: 'issueIdentityKey' });
+      const { identityId } = input;
+      if (identityId === undefined) return authorize(input, () => transport);
+      const headers = await readHeaders();
+      const project = projectSessionFromKey(headers.get('Authorization'));
+      if (project && input.projectSessionId !== undefined && input.projectSessionId !== project) {
+        return { status: 'authorization_required', reason: 'project_required' };
       }
-      const scoped = createBotHttpTransport({
-        baseUrl: base, fetch: fetcher, credentials: 'omit', headers: { Authorization: 'Bearer ' + token.key },
+      return authorize({ ...input, projectSessionId: project ?? input.projectSessionId }, async signal => {
+        const token = await issueIdentityKey(identityId, { signal }, jsonRequests(headers));
+        if (!token.key?.startsWith('bot_ik_') || token.identityId !== identityId) {
+          throw new BotSdkError('Invalid temporary key', { operation: 'issueIdentityKey' });
+        }
+        return connectorRequests(jsonRequests(new Headers({ Authorization: 'Bearer ' + token.key })));
       });
-      return authorizeSuperun(scoped, { ...input, projectSessionId });
     },
     async openDesktop(botId: string, conversationId: string, opts?: ConversationRequestOptions) {
       const path = conversation(botId, conversationId) + '/desktop';
@@ -333,10 +364,6 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
       json<BotIdentityAccess>(`${identityPath(id)}/access`, 'getIdentityAccess', 'GET', opts),
     replaceIdentityAccess: (id: string, access: BotIdentityAccess, opts?: RequestOptions) =>
       json<void>(`${identityPath(id)}/access`, 'replaceIdentityAccess', 'PUT', opts, access),
-    issueIdentityKey: (id: string, opts?: IssueIdentityKeyOptions) => {
-      const additions = opts?.botIds || opts?.groupIds ? { botIds: opts.botIds, groupIds: opts.groupIds } : undefined;
-      return json<BotIdentityKey>(`${identityPath(id)}/keys`, 'issueIdentityKey', 'POST', opts, additions);
-    },
     revokeIdentityKey: (id: string, opts?: RequestOptions) =>
       json<void>(`/identity-keys/${segment(id)}`, 'revokeIdentityKey', 'DELETE', opts),
     listAssets: (botId: string, opts?: RequestOptions) =>
@@ -393,14 +420,6 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
       json<void>(memory(botId, storeId, id), 'deleteMemory', 'DELETE', opts),
     listConnections: (botId: string, opts?: RequestOptions) =>
       json<BotPage<string>>(`${bot(botId)}/connections`, 'listConnections', 'GET', opts),
-    authorizeConnector: (botId: string, cid: string | undefined, key: string, opts?: ConversationRequestOptions) =>
-      json<{ authorization: BotConnectorAuthorization }>(`${connector(botId, cid, key)}/authorize` + groupQuery(opts),
-        'authorizeConnector', 'POST', opts),
-    completeConnectorAuthorization: (botId: string, cid: string | undefined, attemptToken: string, opts?: ConversationRequestOptions) =>
-      json<BotConnectorStatus>(`${grantPath(botId, cid)}/oauth-result` + groupQuery(opts),
-        'completeConnectorAuthorization', 'POST', opts, { attemptToken }),
-    getConnectorStatus: (botId: string, cid: string | undefined, key: string, opts?: ConversationRequestOptions) =>
-      json<BotConnectorStatus>(connector(botId, cid, key) + groupQuery(opts), 'getConnectorStatus', 'GET', opts),
     selectConnectorVault: (botId: string, cid: string, key: string, vaultId: string, opts?: RequestOptions) =>
       json<void>(`${connector(botId, cid, key)}/select`, 'selectConnectorVault', 'POST', opts, { vaultId }),
     unlinkConnection: (botId: string, vaultId: string, opts?: RequestOptions) =>

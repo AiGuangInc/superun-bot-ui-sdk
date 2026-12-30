@@ -100,6 +100,79 @@ describe('Superun project OAuth', () => {
       expect(callback).toMatchObject({ mode: 'no-cors', credentials: 'omit', redirect: 'follow', referrerPolicy: 'no-referrer' });
     });
 
+  it('shares one first grant, including the Identity exchange, then checks status again', async () => {
+    const { fetch, input, auth } = fixture();
+    const server = createBotHttpTransport({
+      baseUrl: '/runtime', headers: { Authorization: 'Bearer sbp_project-A.superun.com/test' }, fetch,
+    });
+    const check = () => server.ensureSuperunAuthorization({ ...input, identityId: '42' });
+    const page = consentPage();
+    let release!: () => void;
+    auth.oauth.getAuthorizationDetails.mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve(body(consent));
+    }));
+    const results = Promise.all([check(), check()]);
+    await waitFor(() => expect(auth.oauth.getAuthorizationDetails).toHaveBeenCalledOnce());
+    release();
+    expect(await results).toEqual([connected, connected]);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(page).toHaveBeenCalledOnce();
+    expect(auth.oauth.approveAuthorization).toHaveBeenCalledOnce();
+    fetch.mockResolvedValueOnce(json({ key: 'bot_ik_new', identityId: '42' }))
+      .mockResolvedValueOnce(json({ ...connected, authStatus: 'valid' }));
+    expect(await check()).toEqual(connected);
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+
+  it('isolates Identity grants and does not override the project selected by the PAT', async () => {
+    const { input, fetch } = fixture();
+    const server = createBotHttpTransport({
+      baseUrl: '/runtime', headers: { Authorization: 'Bearer sbp_project-A.superun.com/test' }, fetch,
+    });
+    expect(await server.ensureSuperunAuthorization({ ...input, identityId: '42', projectSessionId: 'project-B' }))
+      .toEqual({ status: 'authorization_required', reason: 'project_required' });
+    expect(fetch).not.toHaveBeenCalled();
+    fetch.mockImplementation(async (path, init) => {
+      const id = String(path).split('/').at(-2);
+      if (String(path).endsWith('/keys')) return json({ key: 'bot_ik_' + id, identityId: id });
+      const token = new Headers(init?.headers).get('Authorization');
+      return json({ ...connected, authStatus: 'valid', vaultId: 'vault-' + token?.slice(-2) });
+    });
+    const results = await Promise.all(['42', '43'].map(identityId =>
+      server.ensureSuperunAuthorization({ ...input, identityId })));
+    expect(results).toEqual([{ ...connected, vaultId: 'vault-42' }, { ...connected, vaultId: 'vault-43' }]);
+  });
+
+  it('keeps an ongoing grant for another caller after cancellation', async () => {
+    const { transport, input, auth } = fixture();
+    const ctl = new AbortController();
+    const page = consentPage();
+    let release!: () => void;
+    auth.oauth.getAuthorizationDetails.mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve(body(consent));
+    }));
+    const first = transport.ensureSuperunAuthorization({ ...input, signal: ctl.signal });
+    const second = transport.ensureSuperunAuthorization(input);
+    await waitFor(() => expect(auth.oauth.getAuthorizationDetails).toHaveBeenCalledOnce());
+    ctl.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+    release();
+    expect(await second).toEqual(connected);
+    expect(page).toHaveBeenCalledOnce();
+  });
+
+  it('supports Node 18 ESM with no global Web Crypto', async () => {
+    const { input, transport, network, auth } = fixture();
+    vi.stubGlobal('document', undefined);
+    vi.stubGlobal('crypto', undefined);
+    vi.spyOn(URLSearchParams.prototype, 'size', 'get').mockReturnValue(undefined!);
+    network.mockResolvedValueOnce(new Response(null, { status: 302, headers: {
+      Location: 'https://orders.example.com/oauth/consent?authorization_id=auth-id',
+    } }));
+    expect(await transport.ensureSuperunAuthorization(input)).toEqual(connected);
+    expect(auth.oauth.approveAuthorization).toHaveBeenCalledOnce();
+  });
+
   it.each(['yun', 'app'])('allows the matching canonical project consent host under superun.%s', async domain => {
     const { transport, input } = fixture();
     consentPage('https://id--project-a.superun.' + domain + '/superun/consent?authorization_id=auth-id');
@@ -218,7 +291,7 @@ describe('BotProvider automatic card handling', () => {
     const load = vi.fn();
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     const msg = message({ liveTarget: { botId, groupId, conversationId: 'member-session' } });
-    const ui = () => <StrictMode><BotProvider client={client} superunAuth={{ mode: 'silent', supabase }}>
+    const ui = () => <StrictMode><BotProvider client={client} superunAuth={{ mode: 'silent', supabase, projectSessionId }}>
       <BotMessageContent message={msg} onLoadConnectorAction={load} />
     </BotProvider></StrictMode>;
     const view = render(ui());
@@ -253,6 +326,61 @@ describe('BotProvider automatic card handling', () => {
     expect(auth.oauth.approveAuthorization).toHaveBeenCalledOnce();
   });
 
+  it.each(['invalid', 'valid', 'unknown', 'selection_required'])('checks member status %s before consent', async status => {
+    const member = 'bot_' + 'b'.repeat(32);
+    const { transport, supabase, auth } = fixture({ resource: authParams.resource.replace('/member/', '/' + member + '/') });
+    consentPage();
+    vi.spyOn(transport, 'getConnectorStatus').mockResolvedValue(status === 'selection_required'
+      ? { key, status } : { key, status: 'verification_failed', authStatus: status as 'valid' | 'invalid' | 'unknown' });
+    const result = await transport.ensureSuperunAuthorization({
+      botId: 'leader', groupId: 'grp_team', supabase, projectSessionId,
+      card: { conversationId: 'chat', cardId: 'card', actionId: 'action' },
+    });
+    expect(result.status).toBe(status === 'invalid' ? 'connected' : 'authorization_required');
+    expect(auth.oauth.approveAuthorization).toHaveBeenCalledTimes(status === 'invalid' ? 1 : 0);
+  });
+
+  it('uses the latest token without restarting when a parent recreates its public config', async () => {
+    const { transport } = fixture();
+    const page = consentPage();
+    const client = createBotClient({ transport });
+    const finish = vi.spyOn(transport, 'finishConnectorCardAction');
+    let release!: () => void;
+    const details = new Promise<Response>(resolve => { release = () => resolve(json(consent)); });
+    const project = vi.fn(async (url: RequestInfo | URL, opts?: RequestInit) =>
+      String(url).endsWith('/user') ? json({ id: 'alex' }) : opts?.method === 'POST' ? json(approved) : details);
+    const ui = (token: string) => <BotProvider client={client} superunAuth={{ mode: 'silent', projectSessionId,
+      supabase: { supabaseUrl, anonKey: 'anon', getAccessToken: () => token, fetch: project },
+    }}>
+      <BotMessageContent message={message({ liveTarget: { botId, conversationId: 'chat' } })} />
+    </BotProvider>;
+    const view = render(ui('first'));
+    await waitFor(() => expect(project).toHaveBeenCalledTimes(2));
+    view.rerender(ui('refreshed'));
+    release();
+    await waitFor(() => expect(finish).toHaveBeenCalledOnce());
+    expect(page).toHaveBeenCalledOnce();
+    const approval = project.mock.calls.find(([, opts]) => opts?.method === 'POST');
+    expect(new Headers(approval?.[1]?.headers).get('Authorization')).toBe('Bearer refreshed');
+  });
+
+  it('only confirms a pending action, even after the card is projected again', async () => {
+    const { transport, supabase, auth } = fixture();
+    const page = consentPage();
+    const finish = vi.spyOn(transport, 'finishConnectorCardAction')
+      .mockResolvedValueOnce({ status: 'pending' }).mockResolvedValue(connected);
+    const client = createBotClient({ transport });
+    const ui = (status: string) => <BotProvider client={client} superunAuth={{ mode: 'silent', supabase, projectSessionId }}>
+      <BotMessageContent message={message({ status, liveTarget: { botId, conversationId: 'chat' } })} />
+    </BotProvider>;
+    const view = render(ui('authorization_required'));
+    await waitFor(() => expect(finish).toHaveBeenCalledOnce());
+    view.rerender(ui('pending'));
+    await waitFor(() => expect(finish).toHaveBeenCalledTimes(2));
+    expect(page).toHaveBeenCalledOnce();
+    expect(auth.oauth.approveAuthorization).toHaveBeenCalledOnce();
+  });
+
   it('confirms the same applying card once at idle without another consent', async () => {
     const { transport, supabase, auth, network } = fixture();
     const finish = vi.spyOn(transport, 'finishConnectorCardAction')
@@ -263,12 +391,13 @@ describe('BotProvider automatic card handling', () => {
     const original = feed.getSnapshot();
     const state = vi.spyOn(feed, 'getSnapshot').mockReturnValue({ ...original, sessionStatus: 'running' });
     const listener = vi.spyOn(feed, 'subscribe');
-    const ui = (status: string) => <StrictMode><BotProvider client={client} superunAuth={{ mode: 'silent', supabase }}>
+    const ui = (status: string) => <StrictMode><BotProvider client={client} superunAuth={{ mode: 'silent', supabase, projectSessionId }}>
       <BotMessageContent message={message({ status, liveTarget: { botId, conversationId: 'chat' } })} />
     </BotProvider></StrictMode>;
     const view = render(ui('authorization_required'));
     await waitFor(() => expect(finish).toHaveBeenCalledOnce());
-    view.rerender(ui('applying'));
+    view.unmount();
+    render(ui('applying'));
     await waitFor(() => expect(listener).toHaveBeenCalledOnce());
     expect(finish).toHaveBeenCalledOnce();
     state.mockReturnValue({ ...original, sessionStatus: 'idle' });
@@ -282,7 +411,30 @@ describe('BotProvider automatic card handling', () => {
     expect(network).toHaveBeenCalledOnce();
   });
 
-  it('stops before approval when the host disables silent authorization', async () => {
+  it('releases an applying group card when its session terminates', async () => {
+    const { transport, supabase, fetch } = fixture();
+    const client = createBotClient({ transport });
+    const group = client.group('team');
+    const snapshot = group.getSnapshot();
+    const state = (status: string) => ({
+      ...snapshot, botStatuses: { [botId]: { botId, conversationId: 'chat', status } },
+    });
+    const read = vi.spyOn(group, 'getSnapshot').mockReturnValue(state('running'));
+    const stop = vi.fn();
+    const subscribe = vi.spyOn(group, 'subscribe').mockReturnValue(stop);
+    const liveTarget = { botId, groupId: 'team', conversationId: 'chat' };
+    const view = render(<BotProvider client={client} superunAuth={{ mode: 'silent', supabase, projectSessionId }}>
+      <BotMessageContent message={message({ status: 'applying', liveTarget })} />
+    </BotProvider>);
+    await waitFor(() => expect(subscribe).toHaveBeenCalledOnce());
+    read.mockReturnValue(state('terminated'));
+    subscribe.mock.calls[0]![0]();
+    await waitFor(() => expect(view.container.querySelector('.bot-connector-card')).not.toBeNull());
+    expect(stop).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['disabled', 'another project'])('stops the old approval when the host switches to %s', async next => {
     const { transport, supabase, auth, fetch, network } = fixture();
     consentPage();
     const client = createBotClient({ transport });
@@ -292,17 +444,32 @@ describe('BotProvider automatic card handling', () => {
       release = () => resolve(body(consent));
     }));
     const msg = message({ liveTarget: { botId, conversationId: 'session' } });
-    const ui = (enabled: boolean) => <BotProvider client={client} superunAuth={enabled ? { mode: 'silent', supabase } : undefined}>
+    const ui = (project?: string) => <BotProvider client={client}
+      superunAuth={project ? { mode: 'silent', supabase, projectSessionId: project } : undefined}>
       <BotMessageContent message={msg} />
     </BotProvider>;
-    const view = render(ui(true));
+    const view = render(ui(projectSessionId));
     await waitFor(() => expect(auth.oauth.getAuthorizationDetails).toHaveBeenCalledOnce());
-    view.rerender(ui(false));
+    view.rerender(ui(next === 'disabled' ? undefined : 'project-B'));
     release();
     await expect(ensure.mock.results[0]!.value).rejects.toMatchObject({ name: 'AbortError' });
     expect(auth.oauth.approveAuthorization).not.toHaveBeenCalled();
     expect(fetch).toHaveBeenCalledOnce();
     expect(network).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'project-B'])('requires an independent host project pin (%s) even for the same issuer', async project => {
+    const { transport, supabase, auth, fetch } = fixture();
+    const load = vi.fn();
+    const client = createBotClient({ transport });
+    // Untyped JavaScript callers may omit the pin.
+    const config = { mode: 'silent' as const, supabase, projectSessionId: project! };
+    render(<BotProvider client={client} superunAuth={config}>
+      <BotMessageContent message={message({ liveTarget: { botId, conversationId: 'chat' } })} onLoadConnectorAction={load} />
+    </BotProvider>);
+    await waitFor(() => expect(load).toHaveBeenCalledOnce());
+    expect(fetch).not.toHaveBeenCalled();
+    expect(auth.oauth.approveAuthorization).not.toHaveBeenCalled();
   });
 
   it('never approves replayed, third-party or disabled cards', async () => {
@@ -313,7 +480,7 @@ describe('BotProvider automatic card handling', () => {
     history.apply({ id: 'be_1', type: 'bot.connector', card_id: 'old', action_id: 'old-action',
       bot_id: 'member', conversation_id: 'session', connector_key: key, status: 'authorization_required' });
     const liveTarget = { botId, conversationId: 'session' };
-    render(<><BotProvider client={client} superunAuth={{ mode: 'silent', supabase }}>
+    render(<><BotProvider client={client} superunAuth={{ mode: 'silent', supabase, projectSessionId }}>
       <BotMessageContent message={history.snapshot()[0]!} onLoadConnectorAction={load} />
       <BotMessageContent message={message({ key: 'third-party', liveTarget })} onLoadConnectorAction={load} />
     </BotProvider><BotProvider client={client}>
@@ -327,7 +494,7 @@ describe('BotProvider automatic card handling', () => {
     const { transport, supabase, auth } = fixture();
     consentPage('https://other.example/oauth/consent?authorization_id=bad');
     const load = vi.fn();
-    render(<BotProvider client={createBotClient({ transport })} superunAuth={{ mode: 'silent', supabase }}>
+    render(<BotProvider client={createBotClient({ transport })} superunAuth={{ mode: 'silent', supabase, projectSessionId }}>
       <BotMessageContent message={message({ liveTarget: { botId, conversationId: 's' } })}
         onLoadConnectorAction={load} />
     </BotProvider>);

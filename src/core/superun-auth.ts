@@ -1,5 +1,10 @@
+import type { BotClient } from './client.js';
 import type { BotHttpTransport } from './http.js';
-import type { BotConnectorOAuthAction, BotConnectorStatus, ConversationRequestOptions } from './types.js';
+import type { BotConnectorCard, BotConnectorOAuthAction, BotConnectorStatus, ConversationRequestOptions } from './types.js';
+
+type ConnectorApi = Pick<BotHttpTransport,
+  'getConnectorCardAction' | 'finishConnectorCardAction' | 'getConnectorStatus' |
+  'authorizeConnector' | 'completeConnectorAuthorization'>;
 
 type AuthResponse = { data: unknown; error: unknown };
 
@@ -16,14 +21,15 @@ export type SuperunSupabase = {
   supabaseUrl: string;
   anonKey: string;
   getAccessToken(): Promise<string | null> | string | null;
+  /** Authenticated Supabase requests only. The OAuth redirect and callback use anonymous global fetch. */
   fetch?: typeof globalThis.fetch;
 };
 
 export interface BotSuperunAuth {
   mode: 'silent';
   supabase: SuperunSupabase;
-  /** Pin the exact published Superun project when projects share an Auth origin. */
-  projectSessionId?: string;
+  /** The host project, independent of card data and of the Supabase Auth origin. */
+  projectSessionId: string;
 }
 
 export interface SuperunAuthorizationOptions extends ConversationRequestOptions {
@@ -36,7 +42,7 @@ export interface SuperunAuthorizationOptions extends ConversationRequestOptions 
   /** Alternatively, supply the existing published app connector key. */
   connectorKey?: string;
   /** Only for an existing conversation action. Never start a second grant for that action. */
-  card?: { conversationId: string; cardId: string; actionId: string; expiresAt?: string };
+  card?: { conversationId: string; cardId: string; actionId: string; expiresAt?: string; status?: string };
 }
 
 export type SuperunAuthorizationResult =
@@ -60,10 +66,21 @@ export function projectSessionFromKey(header: string | null): string | undefined
   } catch { /* No project locator. */ }
 }
 
+export function isSuperunConnector(key: string) {
+  return /^bot-superun-app-[0-9a-f]{20}-mcp$/.test(key);
+}
+
 async function connectorKey(sessionId: string) {
-  if (!/^[a-zA-Z0-9][\w-]{0,63}$/.test(sessionId)) return;
+  if (typeof sessionId !== 'string' || !/^[a-zA-Z0-9][\w-]{0,63}$/.test(sessionId)) return;
   const payload = new TextEncoder().encode('superun:' + sessionId);
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', payload));
+  // Keep the Node 18 fallback out of browser bundles.
+  let subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    if (typeof process === 'undefined' || !process.versions?.node) return;
+    const builtin = 'node:crypto';
+    subtle = (await import(/* @vite-ignore */ /* webpackIgnore: true */ builtin)).webcrypto.subtle;
+  }
+  const hash = new Uint8Array(await subtle.digest('SHA-256', payload));
   const suffix = Array.from(hash.slice(0, 10), b => b.toString(16).padStart(2, '0')).join('');
   return 'bot-superun-app-' + suffix + '-mcp';
 }
@@ -130,7 +147,7 @@ async function checkAction(action: BotConnectorOAuthAction, issuer: string, key:
   const sessionId = target?.[2];
   const resourceBot = target?.[1];
   if ((action.type && action.type !== 'bot.connector.oauth/v1') || url.origin + url.pathname !== issuer + '/oauth/authorize' ||
-      url.username || url.password || url.hash || params.size !== 8 || params.get('response_type') !== 'code' ||
+      url.username || url.password || url.hash || [...params].length !== 8 || params.get('response_type') !== 'code' ||
       params.get('scope') !== 'email' || params.get('code_challenge_method') !== 'S256' ||
       !/^[\w-]{43}$/.test(params.get('code_challenge') ?? '') || !client || !state || state.length < 16 ||
       !callback || !/^https:\/\/sga\.superun\.(com|ai)\/v1\/oma\/oauth\/callback$/.test(callback) ||
@@ -159,13 +176,13 @@ async function getAuthorizationId(url: URL, sessionId: string, signal?: AbortSig
   } else if (browser && consent.origin !== window.location.origin) return;
   if (consent.protocol !== 'https:' || consent.username || consent.password ||
       consent.hash || !['/oauth/consent', '/superun/consent'].includes(consent.pathname) ||
-      consent.searchParams.size !== 1 || !id || !/^[\w-]+$/.test(id)) return;
+      [...consent.searchParams].length !== 1 || !id || !/^[\w-]+$/.test(id)) return;
   return id;
 }
 
 async function consent(
   auth: ReturnType<typeof adapter>, userId: string, action: BotConnectorOAuthAction,
-  api: BotHttpTransport, input: SuperunAuthorizationOptions, key: string,
+  api: ConnectorApi, input: SuperunAuthorizationOptions, key: string,
 ) {
   const { botId, groupId, signal } = input;
   const fresh = () => !action.expiresAt || Date.parse(action.expiresAt) > Date.now();
@@ -176,7 +193,9 @@ async function consent(
     // The leader owns the card. Verify the member's project through the same group before approving.
     if (!groupId || !/^bot_[a-f0-9]{32}$/.test(expected.resourceBot)) return false;
     const member = await api.getConnectorStatus(expected.resourceBot, undefined, key, { groupId, signal });
-    if (member.key !== key || member.authStatus !== 'not_logged_in') return false;
+    // Gateway also issues a fresh login card for a known-invalid credential.
+    if (member.key !== key || member.status === 'selection_required' ||
+        (member.authStatus !== 'not_logged_in' && member.authStatus !== 'invalid')) return false;
   }
   const id = await getAuthorizationId(expected.url, expected.sessionId, signal);
   if (!id) return false;
@@ -196,7 +215,7 @@ async function consent(
   const callback = new URL(redirect);
   const params = callback.searchParams;
   if (callback.origin + callback.pathname !== expected.callback || callback.username || callback.password || callback.hash ||
-      params.size !== 2 || params.get('state') !== expected.state || !params.get('code') ||
+      [...params].length !== 2 || params.get('state') !== expected.state || !params.get('code') ||
       await currentUser(auth) !== userId || !fresh()) return false;
   signal?.throwIfAborted();
   // OPMA returns HTML. Confirm success through the normal Bot result endpoint, including after a lost response.
@@ -217,48 +236,143 @@ function connected(status: BotConnectorStatus): SuperunAuthorizationResult {
   return manual(status.reason || status.status);
 }
 
-export async function authorizeSuperun(
-  api: BotHttpTransport, input: SuperunAuthorizationOptions,
-): Promise<SuperunAuthorizationResult> {
-  const { botId, groupId, card, projectSessionId, signal } = input;
+type Grant = {
+  controller: AbortController;
+  result: Promise<SuperunAuthorizationResult>;
+  callers: number;
+};
+
+// Each caller owns its cancellation. Never cache a completed grant or a failed attempt.
+async function join(grant: Grant, signal?: AbortSignal) {
+  grant.callers++;
+  let abort: (() => void) | undefined;
+  try {
+    if (!signal) return await grant.result;
+    return await new Promise<SuperunAuthorizationResult>((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      grant.result.then(resolve, reject);
+    });
+  } finally {
+    if (abort) signal?.removeEventListener('abort', abort);
+    if (--grant.callers === 0 && signal?.aborted) grant.controller.abort();
+  }
+}
+
+export function createSuperunAuthorizer() {
+  const grants = new Map<string, Grant>();
+  return async (input: SuperunAuthorizationOptions, connect: (signal: AbortSignal) => ConnectorApi | Promise<ConnectorApi>) => {
+    const { botId, groupId, identityId, card, projectSessionId, signal } = input;
+    signal?.throwIfAborted();
+    const key = projectSessionId === undefined ? input.connectorKey : await connectorKey(projectSessionId);
+    if (!key || !isSuperunConnector(key) || (input.connectorKey !== undefined && input.connectorKey !== key)) {
+      return manual('project_required');
+    }
+    signal?.throwIfAborted();
+    let userId, issuer;
+    try {
+      const auth = adapter(input.supabase, signal);
+      issuer = auth.issuer;
+      userId = await currentUser(auth);
+    } catch {
+      signal?.throwIfAborted();
+      return manual('login_required');
+    }
+    signal?.throwIfAborted();
+    const scope = JSON.stringify([identityId, botId, groupId, key, issuer, userId,
+      card?.conversationId, card?.cardId, card?.actionId, card?.status ?? 'authorization_required']);
+    const existing = grants.get(scope);
+    if (existing && !existing.controller.signal.aborted) return join(existing, signal);
+
+    const controller = new AbortController();
+    const result = Promise.resolve(connect(controller.signal))
+      .then(api => authorizeSuperun(api, { ...input, signal: controller.signal }, key, userId))
+      .finally(() => {
+        if (grants.get(scope)?.controller === controller) grants.delete(scope);
+      });
+    const grant = { controller, result, callers: 0 };
+    grants.set(scope, grant);
+    return join(grant, signal);
+  };
+}
+
+async function authorizeSuperun(api: ConnectorApi, input: SuperunAuthorizationOptions, key: string, userId: string) {
+  const { botId, groupId, card, signal } = input;
   const opts = { groupId, signal };
   signal?.throwIfAborted();
-  let auth, userId;
-  try {
-    auth = adapter(input.supabase, signal);
-    userId = await currentUser(auth);
-  } catch {
-    signal?.throwIfAborted();
-    return manual('login_required');
-  }
-  const key = projectSessionId ? await connectorKey(projectSessionId) : input.connectorKey;
-  if (!key || !/^bot-superun-app-[0-9a-f]{20}-mcp$/.test(key) || (input.connectorKey && key !== input.connectorKey)) {
-    return manual('project_required');
-  }
-
   let action: BotConnectorOAuthAction;
   let finish: () => Promise<BotConnectorStatus>;
   if (card) {
     if (!api.getConnectorCardAction || !api.finishConnectorCardAction) return manual('unsupported');
     const args = [botId, card.conversationId, card.cardId, card.actionId] as const;
+    finish = () => api.finishConnectorCardAction!(...args, false, opts);
+    // These statuses already have a consent attempt. Only ask for its result.
+    if (card.status === 'applying' || card.status === 'pending') return connected(await finish());
+    if (card.status !== undefined && card.status !== 'authorization_required') return manual(card.status);
     const current = await api.getConnectorCardAction(...args, opts);
     if (!('authorizationUrl' in current)) return manual('unsupported');
     action = { ...current, expiresAt: card.expiresAt ?? current.expiresAt };
-    finish = () => api.finishConnectorCardAction!(...args, false, opts);
   } else {
     const status = await api.getConnectorStatus(botId, undefined, key, opts);
     if (status.authStatus === 'valid' && status.vaultId) return connected(status);
     if (status.authStatus !== 'not_logged_in' || status.status === 'selection_required') return manual(status.status);
+    signal?.throwIfAborted();
     const { authorization } = await api.authorizeConnector(botId, undefined, key, opts);
     if (authorization.key !== key || !authorization.attemptToken) return manual('untrusted_request');
     action = authorization;
     finish = () => api.completeConnectorAuthorization(botId, undefined, authorization.attemptToken, opts);
   }
   try {
-    if (!await consent(auth, userId, action, api, input, key)) return manual('untrusted_request');
+    signal?.throwIfAborted();
+    if (!await consent(adapter(input.supabase, signal), userId, action, api, input, key)) return manual('untrusted_request');
   } catch {
     signal?.throwIfAborted();
     return manual('consent_required');
   }
+  signal?.throwIfAborted();
   return connected(await finish());
+}
+
+// An applying card already has a Vault. Its live feed, including after a view remount,
+// determines when the same action can mount it. Never authorize a second time.
+async function waitForIdle(client: BotClient, target: NonNullable<BotConnectorCard['liveTarget']>, signal: AbortSignal) {
+  const { botId, conversationId, groupId } = target;
+  const group = groupId && !target.feed ? client.group(groupId) : undefined;
+  const feed = group ?? (target.feed === 'raw' ? client.conversation(botId, conversationId, groupId)
+    : client.botConversation(botId, conversationId, groupId));
+  signal.throwIfAborted();
+  return new Promise<boolean>(resolve => {
+    const stop = feed.subscribe(check);
+    function abort() { done(false); }
+    function done(ready: boolean) {
+      stop();
+      signal.removeEventListener('abort', abort);
+      resolve(ready);
+    }
+    function check() {
+      const snapshot = feed.getSnapshot();
+      const member = snapshot.botStatuses[botId];
+      const status = group ? member?.status : snapshot.sessionStatus;
+      if (snapshot.connection === 'failed' || (!status && snapshot.connection === 'idle') || status === 'terminated' ||
+          (group && member?.conversationId && member.conversationId !== conversationId)) return done(false);
+      if (status === 'idle') done(true);
+    }
+    signal.addEventListener('abort', abort, { once: true });
+    check();
+  });
+}
+
+export async function authorizeLiveCard(
+  client: BotClient, config: BotSuperunAuth, card: BotConnectorCard, signal: AbortSignal,
+) {
+  const { liveTarget, actionId, status, key } = card;
+  if (!liveTarget || !actionId || !config.projectSessionId) return false;
+  if (status === 'applying' && (await connectorKey(config.projectSessionId) !== key ||
+      !await waitForIdle(client, liveTarget, signal))) return false;
+  const { botId, groupId, conversationId } = liveTarget;
+  const result = await client.ensureSuperunAuthorization({
+    botId, groupId, supabase: config.supabase, projectSessionId: config.projectSessionId, connectorKey: key, signal,
+    card: { conversationId, cardId: card.id, actionId, status, expiresAt: card.expiresAt },
+  });
+  return result.status === 'connected' || (result.status === 'applying' && status !== 'applying');
 }

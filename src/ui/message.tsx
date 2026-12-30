@@ -84,7 +84,8 @@ function ConnectorCard({
     return () => clearTimeout(timer);
   }, [deadline]);
   const pending = ['authorization_required', 'pending'].includes(card.status);
-  const expired = pending && deadline <= Date.now();
+  const pastDeadline = deadline <= Date.now();
+  const expired = pending && pastDeadline;
   const awaiting = pending && !expired;
   const status = expired ? 'expired' : card.status;
   const source = actionSource(message);
@@ -95,7 +96,7 @@ function ConnectorCard({
   // Hosts often pass inline callbacks; keep the latest without refetching on every render.
   const latest = useRef({ onLoadConnectorAction, finish, source });
   latest.current = { onLoadConnectorAction, finish, source };
-  const silent = useSuperunAuthorization(card, awaiting, message);
+  const silent = useSuperunAuthorization(card, !pastDeadline && (pending || status === 'applying'));
   const canLoad = !silent && Boolean(onLoadConnectorAction);
   useEffect(() => {
     setAction(undefined);

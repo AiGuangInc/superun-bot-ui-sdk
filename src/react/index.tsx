@@ -16,8 +16,8 @@ import type { BotClient, BotConversationClient, BotGroupClient, ConversationSnap
 import { createBotIdentityTransport } from '../core/http.js';
 import type { BotIdentityTransportOptions } from '../core/http.js';
 import { projectBotThreads } from '../core/threads.js';
-import type { BotSuperunAuth } from '../core/superun-auth.js';
-import type { BotConnectorCard, BotConversation, BotEventListener, BotMessage, BotMessageInput, BotProfile, RequestOptions } from '../core/types.js';
+import { authorizeLiveCard, isSuperunConnector, type BotSuperunAuth } from '../core/superun-auth.js';
+import type { BotConnectorCard, BotConversation, BotEventListener, BotMessageInput, BotProfile, RequestOptions } from '../core/types.js';
 
 const Context = createContext<{ client: BotClient; botId?: string; profiles: ReadonlyMap<string, BotProfile> } | null>(null);
 const EMPTY_PROFILES: readonly BotProfile[] = [];
@@ -51,90 +51,55 @@ export type BotProviderProps = ProviderChildren & (
 const SuperunContext = createContext<BotSuperunAuth | undefined>(undefined);
 
 export function BotProvider({ superunAuth, ...props }: BotProviderProps) {
-  return <SuperunContext.Provider value={superunAuth}>
+  const projectSessionId = superunAuth?.mode === 'silent' ? superunAuth.projectSessionId : undefined;
+  const source = superunAuth?.supabase;
+  const client = source && 'auth' in source ? source : undefined;
+  const raw = source && !('auth' in source) ? source : undefined;
+  const { supabaseUrl, anonKey } = raw ?? {};
+  const latest = useRef({ projectSessionId, raw });
+  latest.current = { projectSessionId, raw };
+  // An inline public config may be recreated every render. Refresh its token reader within the same project only.
+  const auth = useMemo<BotSuperunAuth | undefined>(() => {
+    if (!projectSessionId) return;
+    if (client) return { mode: 'silent', projectSessionId, supabase: client };
+    if (!supabaseUrl || !anonKey) return;
+    const current = () => {
+      const { projectSessionId: active, raw: value } = latest.current;
+      return active === projectSessionId && value?.supabaseUrl === supabaseUrl && value.anonKey === anonKey ? value : undefined;
+    };
+    return { mode: 'silent', projectSessionId, supabase: {
+      supabaseUrl, anonKey,
+      getAccessToken: () => current()?.getAccessToken() ?? null,
+      get fetch() { return current()?.fetch; },
+    } };
+  }, [projectSessionId, client, supabaseUrl, anonKey]);
+  return <SuperunContext.Provider value={auth}>
     {props.client ? <ClientProvider {...props} /> : <IdentityProvider {...props} />}
   </SuperunContext.Provider>;
 }
 
-// Keep strict-mode remounts and multiple views of the same live card on the same attempt.
-// Entries disappear with their projection. Historical cards have no liveTarget.
-const attempts = new WeakMap<BotConnectorCard, {
-  result: Promise<boolean>; controller: AbortController; views: number;
-}>();
-
-// A successful grant can arrive while the Bot is replying. Check the original action once
-// at idle so its persisted card also reflects the mounted credential. Never restart OAuth.
-async function confirmAtIdle(
-  client: BotClient, target: NonNullable<BotConnectorCard['liveTarget']>,
-  card: BotConnectorCard, message: BotMessage, signal: AbortSignal,
-) {
-  const { botId, conversationId, groupId } = target;
-  const feed = groupId ? client.group(groupId) : client.botConversation(botId, conversationId);
-  const idle = () => {
-    const snapshot = feed.getSnapshot();
-    return (groupId ? snapshot.botStatuses[botId]?.status : snapshot.sessionStatus) === 'idle';
-  };
-  signal.throwIfAborted();
-  if (!idle()) await new Promise<void>(resolve => {
-    const stop = feed.subscribe(() => { if (idle()) done(); });
-    function done() {
-      stop();
-      signal.removeEventListener('abort', done);
-      resolve();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
-  signal.throwIfAborted();
-  const result = groupId ? await client.group(groupId).finishConnector?.(message, card)
-    : await client.botConversation(botId, conversationId).finishConnector(card);
-  return !!result && result.status === 'connected';
-}
-
-export function useSuperunAuthorization(card: BotConnectorCard, awaiting: boolean, message: BotMessage) {
+export function useSuperunAuthorization(card: BotConnectorCard, enabled: boolean) {
   const client = useContext(Context)?.client;
   const config = useContext(SuperunContext);
-  const supabase = config?.mode === 'silent' ? config.supabase : undefined;
-  const projectSessionId = config?.projectSessionId;
-  const { liveTarget, actionId, id, key } = card;
-  const [automaticAction, setAutomaticAction] = useState<string>();
-  const applying = card.status === 'applying' && automaticAction === actionId;
-  const eligible = (awaiting || applying) && Boolean(liveTarget && actionId && client && supabase &&
-    /^bot-superun-app-[0-9a-f]{20}-mcp$/.test(key));
-  const [manual, setManual] = useState<BotConnectorCard>();
-  useEffect(() => {
-    if (!eligible || !client || !liveTarget || !actionId || !supabase) return;
-    if (awaiting) setAutomaticAction(actionId);
-    let active = true;
-    let attempt = attempts.get(card);
-    if (!attempt) {
-      const controller = new AbortController();
-      const { botId, groupId, conversationId } = liveTarget;
-      const result = Promise.resolve().then(async () => {
-        if (applying) return confirmAtIdle(client, liveTarget, card, message, controller.signal);
-        const value = await client.ensureSuperunAuthorization({
-          botId, groupId, supabase, projectSessionId, connectorKey: key, signal: controller.signal,
-          card: { conversationId, cardId: id, actionId, expiresAt: card.expiresAt },
-        });
-        return value.status === 'connected' || value.status === 'applying';
-      }).catch(() => false);
-      attempt = { result, controller, views: 0 };
-      attempts.set(card, attempt);
-    }
-    attempt.views++;
-    void attempt.result.then(ok => {
-      if (active && !ok) {
-        setManual(card);
-        setAutomaticAction(undefined);
-      }
-    });
-    return () => {
-      active = false;
-      attempt.views--;
-      // Let StrictMode reattach first. A disabled provider or dismissed card must stop pending consent.
-      queueMicrotask(() => { if (!attempt.views) attempt.controller.abort(); });
+  const { actionId, id, key, status, expiresAt } = card;
+  const { botId, groupId, conversationId, feed } = card.liveTarget ?? {};
+  const action = useMemo(() => {
+    if (!enabled || !client || !config || !botId || !conversationId || !actionId || !isSuperunConnector(key)) return;
+    return {
+      client, config,
+      card: { id, actionId, key, status, expiresAt, liveTarget: { botId, groupId, conversationId, feed } },
     };
-  }, [actionId, applying, awaiting, card, client, eligible, id, key, liveTarget, message, projectSessionId, supabase]);
-  return eligible && manual !== card;
+  }, [enabled, client, config, botId, conversationId, groupId, feed, actionId, id, key, status, expiresAt]);
+  const [manual, setManual] = useState<typeof action>();
+  useEffect(() => {
+    if (!action) return;
+    const controller = new AbortController();
+    void authorizeLiveCard(action.client, action.config, action.card, controller.signal)
+      .catch(() => false)
+      .then(ok => { if (!ok && !controller.signal.aborted) setManual(action); });
+    return () => controller.abort();
+  }, [action]);
+  return Boolean(action && action !== manual);
 }
 
 /** The caller owns a supplied client. Hooks own their individual connection leases. */
