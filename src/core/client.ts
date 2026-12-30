@@ -136,6 +136,7 @@ function parseBeSeq(id: string | undefined): bigint | undefined {
 }
 
 interface EventFeed {
+  readonly botId?: string;
   readonly feedKey: string;
   readonly conversationId?: string;
   readonly groupId?: string;
@@ -786,7 +787,7 @@ class EventFeedClient {
           ...(!this.windowState && clearedStalePreviews ? { messages: this.projection.snapshot() } : {}),
         });
         this.startBackfill(ctl.signal);
-        await connection.consume((event, id) => { if (active()) this.emit(event, id, true); });
+        await connection.consume((event, id) => { if (active()) this.emit(event, id, 'stream'); });
       } catch (cause) {
         if (!active()) return;
         error = sdkError(cause, 'stream', true);
@@ -826,7 +827,7 @@ class EventFeedClient {
       const chronological = [...result.data].reverse();
       const accepted: BotEvent[] = [];
       for (const event of chronological) {
-        const emitted = this.emit(event, undefined, true, true);
+        const emitted = this.emit(event, undefined, 'sync');
         if (emitted) accepted.push(emitted);
       }
       if (this.options.cache) {
@@ -873,7 +874,7 @@ class EventFeedClient {
     const accepted: BotEvent[] = [];
     for (const batch of pages) {
       for (const event of batch) {
-        const emitted = this.emit(event, undefined, true, true);
+        const emitted = this.emit(event, undefined, 'sync');
         if (emitted) accepted.push(emitted);
       }
     }
@@ -960,7 +961,16 @@ class EventFeedClient {
     return id && !input.id ? { ...input, id } : input;
   }
 
-  private emit(input: BotEvent, sseId?: string, advance = false, skipLiveCacheFlush = false): BotEvent | undefined {
+  private liveConnectorTarget(event: BotEvent) {
+    const { botId, conversationId, groupId } = this.feed;
+    if (botId && conversationId) return { botId, conversationId, groupId };
+    if (groupId && event.group_id === groupId && typeof event.bot_id === 'string' &&
+        typeof event.conversation_id === 'string') {
+      return { botId: event.bot_id, conversationId: event.conversation_id, groupId };
+    }
+  }
+
+  private emit(input: BotEvent, sseId?: string, source: 'history' | 'sync' | 'stream' = 'history'): BotEvent | undefined {
     if (this.feed.cursorPrefix === 'be_' && input.type === 'user.interrupt') {
       this.clearPreviewsAtCursor = null;
       const changed = this.projection.apply(input);
@@ -1064,9 +1074,10 @@ class EventFeedClient {
       this.update({ botStatuses: Object.freeze({ ...this.snapshot.botStatuses, [botId]: next }) });
       return;
     }
-    const event = this.accept(input, sseId, advance);
+    const event = this.accept(input, sseId, source !== 'history');
     if (!event) return;
-    const changed = this.projects(event) && this.projection.apply(event);
+    const changed = this.projects(event) && this.projection.apply(event,
+      source === 'stream' && event.type === 'bot.connector' ? this.liveConnectorTarget(event) : undefined);
     let clearedDeferredPreviews = false;
     if (this.clearPreviewsAtCursor && this.hasReachedBeCursor(this.clearPreviewsAtCursor)) {
       this.clearPreviewsAtCursor = null;
@@ -1085,7 +1096,7 @@ class EventFeedClient {
       ? (windowChanged ? { messages: this.windowState.projection.snapshot() } : {})
       : ((changed || clearedDeferredPreviews) ? { messages: this.projection.snapshot() } : {});
 
-    if (this.options.cache && !skipLiveCacheFlush) {
+    if (this.options.cache && source !== 'sync') {
       const liveAnchor = extractUserAnchor(event);
       if (liveAnchor) {
         const nextAnchors = this.snapshot.anchors.some(item => item.id === liveAnchor.id)
@@ -1196,7 +1207,7 @@ export class BotConversationClient extends EventFeedClient {
     const scope = groupId === undefined ? {} : { groupId };
     super(clientOptions, {
       feedKey: JSON.stringify(['conv', botFeed ? 'bot' : 'raw', botId, conversationId, groupId ?? null]),
-      conversationId,
+      botId, conversationId, ...scope,
       ...(botFeed ? { cursorPrefix: 'be_' } : {
         readConversation: options => transport.getConversation(botId, conversationId, { ...options, ...scope }),
       }),
@@ -1436,6 +1447,13 @@ export class BotClient {
         cache: options.mediaCache ?? createMemoryBotMediaCache(),
       });
     }
+  }
+
+  ensureSuperunAuthorization(options: import('./superun-auth.js').SuperunAuthorizationOptions) {
+    this.assertActive();
+    const transport = this.options.transport;
+    return transport.ensureSuperunAuthorization?.(options) ??
+      Promise.resolve({ status: 'authorization_required' as const, reason: 'unsupported' });
   }
 
   bot(botId: string) {

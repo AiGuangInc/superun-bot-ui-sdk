@@ -880,3 +880,29 @@ describe('native Bot session behavior', () => {
     }
   });
 });
+
+it.each([undefined, 'team'])('only marks new stream actions for same-project authorization in %s', async groupId => {
+  const live = liveStream();
+  const prefix = groupId ? 'ge_' : 'be_';
+  const event = { type: 'bot.connector', connector_key: 'bot-superun-app-' + 'f'.repeat(20) + '-mcp',
+    status: 'authorization_required', card_id: 'old', action_id: 'old-action', id: prefix + '1',
+    ...(groupId && { group_id: groupId, bot_id: 'member', conversation_id: 'member-cid' }) };
+  const list = async () => ({ data: [event], next_page: null });
+  const client = createBotClient({ transport: stubTransport({
+    listBotEvents: list, listGroupEvents: list, openBotStream: async () => live.connection,
+    openGroupStream: async () => live.connection,
+  }) });
+  const feed = groupId ? client.group(groupId) : client.botConversation('member', 'member-cid');
+  const release = feed.connect();
+  try {
+    await vi.waitFor(() => expect(live.connection.consume).toHaveBeenCalledOnce());
+    live.emit({ ...event, id: prefix + '2', card_id: 'new', action_id: 'new-action' });
+    const parts = feed.getSnapshot().messages.map(message => message.parts[0]);
+    expect(parts.map(part => part?.type === 'connector' && part.card.liveTarget)).toEqual([
+      undefined, { botId: 'member', conversationId: 'member-cid', groupId },
+    ]);
+  } finally {
+    release();
+    client.dispose();
+  }
+});

@@ -131,7 +131,7 @@ export class MessageProjection {
     return true;
   }
 
-  apply(event: BotEvent): boolean {
+  apply(event: BotEvent, liveTarget?: import('./types.js').BotConnectorCard['liveTarget']): boolean {
     if (event.type === 'user.interrupt') {
       let changed = this.clearPreviews();
       for (const [id, message] of this.messages) {
@@ -202,6 +202,7 @@ export class MessageProjection {
         ...messageScope(event),
         parts: [{ type: 'connector', card: {
           id: event.card_id, key: event.connector_key, status: event.status,
+          ...(liveTarget && { liveTarget }),
           ...(typeof event.action_id === 'string' && { actionId: event.action_id }),
           ...(typeof event.expires_at === 'string' && { expiresAt: event.expires_at }),
         } }],

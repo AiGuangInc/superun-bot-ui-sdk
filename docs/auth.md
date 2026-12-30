@@ -1,6 +1,6 @@
 # 鉴权与本地联调
 
-[返回首页](../README.md) · [后端签发令牌](#在后端签发临时令牌) · [浏览器接入](#在浏览器中使用) · [管理权限](#管理访问权限) · [其他接入方式](#其他接入方式) · [本地联调](#本地联调)
+[返回首页](../README.md) · [后端签发令牌](#在后端签发临时令牌) · [浏览器接入](#在浏览器中使用) · [管理权限](#管理访问权限) · [项目静默授权](#superun-项目静默授权) · [其他接入方式](#其他接入方式) · [本地联调](#本地联调)
 
 [首页的 React 示例](../README.md#私聊)让浏览器直连 Gateway。用户先登录你的应用，你的后端再为这个用户签发临时令牌。**Owner Key 始终留在可信服务端。**
 
@@ -66,6 +66,59 @@ const client = createBotClient({
 | 完整替换权限 | `replaceIdentityAccess(identityId, { botIds, groupIds })` | 两个数组必传，同时传空数组清空权限。接口为 `PUT /identities/{id}/access` |
 
 **签发令牌只追加授权。** 当用户失去某个 Bot 或群的访问权限时，通过完整替换更新名单。权限属于 Identity，已签发且有效的令牌在后续请求中也使用最新名单。受组织限制的 Owner 只能管理本组织范围。
+
+## Superun 项目静默授权
+
+默认使用手动授权。只有在 Bot 已连接当前发布项目的 MCP、项目已支持 CLI OAuth，且开发者决定允许平台代用户访问项目时，才启用以下任一入口。请向用户说明访问范围、后台使用场景和撤销方式。
+
+请确认发布项目的 Supabase Auth 已开放 OAuth 动态客户端注册。可在 `<supabaseUrl>/auth/v1/.well-known/openid-configuration` 中检查 `registration_endpoint`。仅启用 MCP 的项目也可能缺少这个地址，此时平台无法注册用于独立授权的 OAuth 客户端。
+
+SDK 用当前用户的登录态向项目 Supabase Auth 确认授权。Superun 平台通过已有 CLI OAuth 回调取得独立凭证，保存到该 Identity 的 Vault，供后续对话和后台任务使用。网页的 AT 和 RT 不会传给 Bot Gateway 或 OPMA。关闭页面或移除 SDK 配置不会撤销已授出的访问权限。
+
+### 聊天中按需授权
+
+给已有的 `BotProvider` 传入使用当前用户登录态、支持 `auth.oauth` 的 Supabase 客户端。沿用已有的临时令牌接口和聊天组件。
+
+```tsx
+<BotProvider
+  key={userId}
+  botId={botId}
+  baseUrl={runtimeUrl}
+  identity={{ externalId: userId }}
+  getTemporaryToken={getTemporaryToken}
+  superunAuth={{ mode: 'silent', supabase }}
+>
+  <BotChat />
+</BotProvider>
+```
+
+私聊和群聊共用这个配置。SDK 只处理实时收到的 Superun 应用授权卡片，沿用卡片原有的授权动作。历史记录和其他连接器保持手动操作。浏览器需要允许跨域读取授权跳转的最终地址。SDK 校验当前页面的同源同意页或当前项目对应的 Superun 托管同意页。未登录、项目不匹配或跳转受阻时，仍显示手动授权卡片。
+
+### 创建 Identity 后立即授权
+
+在项目后端验证登录用户，按上文解析 Identity 并授予目标 Bot 或群的访问权限。用同一用户的 Supabase 客户端和项目密钥调用 SDK，无需创建聊天会话。
+
+```ts
+const project = createBotHttpTransport({
+  baseUrl: gatewayUrl + '/bot-runtime',
+  headers: { Authorization: `Bearer ${process.env.SUPERUN_PAT}` },
+});
+const result = await project.ensureSuperunAuthorization({ botId, identityId, supabase });
+```
+
+SDK 使用普通 Identity 临时令牌查询已有授权，有效时直接返回。首次授权成功返回 `{ status: 'connected', vaultId }`。返回 `authorization_required` 时，可让用户在聊天中手动授权。访问群内成员时同时传入 `groupId` 和成员的 `botId`。项目密钥只保存在服务端，`identityId` 应由后端根据当前用户确定。
+
+使用已绑定 Identity 的 `client` 时，直接调用 `client.ensureSuperunAuthorization({ botId, projectSessionId, supabase })`。`projectSessionId` 是 Superun 项目标识，与聊天会话无关。服务端可以从项目密钥推导该值。若多个项目共用同一个 Supabase Auth 地址，请在 `superunAuth` 或接口参数中显式指定它。
+
+两个入口也可以将 `supabase` 替换为以下对象。只提供项目公开配置和当前用户的访问令牌读取函数，沿用应用自己的登录态管理。
+
+```ts
+const supabase = {
+  supabaseUrl,
+  anonKey,
+  getAccessToken: () => currentSession?.access_token ?? null,
+};
+```
 
 ## 其他接入方式
 

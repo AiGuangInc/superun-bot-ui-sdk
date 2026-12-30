@@ -33,3 +33,4 @@ export {
 } from './projection.js';
 export { projectBotGroupMember, projectBotThreads } from './threads.js';
 export type * from './types.js';
+export type { BotSuperunAuth, SuperunAuthorizationOptions, SuperunAuthorizationResult, SuperunSupabase } from './superun-auth.js';

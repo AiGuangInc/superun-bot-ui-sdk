@@ -76,6 +76,12 @@ import { BotGroupChat, botUIChinese } from '@superun/bot/ui';
 
 消息默认发给群 Leader。传入 `memberBotIds` 后，用户可以选择收件 Bot。详见[群成员、头像与话题回复](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/react.md#群聊与话题回复)。
 
+### Superun 项目静默授权（可选）
+
+Bot 已连接当前项目的 MCP 时，开发者可给上面的 `BotProvider` 加上 `superunAuth={{ mode: 'silent', supabase }}`，传入当前用户已登录的 Supabase 客户端。私聊和群聊收到该项目的授权卡片时会尝试自动完成授权，失败时仍可手动操作。默认关闭。
+
+开启后，Superun 平台可以在用户离开网页后继续以该用户身份访问项目。请向用户说明授权范围和撤销方式。需要在首次聊天前完成授权时，可在创建 Identity 并授予 Bot 或群访问权限后[直接调用 SDK](https://github.com/AiGuangInc/superun-bot-ui-sdk/blob/main/docs/auth.md#superun-项目静默授权)。
+
 ## 按需查阅
 
 | 你想做什么 | 从这里开始 |

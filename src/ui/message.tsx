@@ -3,6 +3,7 @@ import { inferBotMediaKind } from '../core/media-cache.js';
 import type {
   BotConnectorCard, BotConnectorCardAction, BotConnectorCliAction, BotConnectorStatus, BotMessage, BotMessagePart, BotProfile,
 } from '../core/types.js';
+import { useSuperunAuthorization } from '../react/index.js';
 import { openConnectorPage } from './actions.js';
 import { BotAvatar, profileAvatar } from './avatar.js';
 import { Icon } from './icons.js';
@@ -94,7 +95,8 @@ function ConnectorCard({
   // Hosts often pass inline callbacks; keep the latest without refetching on every render.
   const latest = useRef({ onLoadConnectorAction, finish, source });
   latest.current = { onLoadConnectorAction, finish, source };
-  const canLoad = Boolean(onLoadConnectorAction);
+  const silent = useSuperunAuthorization(card, awaiting, message);
+  const canLoad = !silent && Boolean(onLoadConnectorAction);
   useEffect(() => {
     setAction(undefined);
     if (!awaiting || !card.actionId || !canLoad) return;
@@ -204,6 +206,7 @@ function ConnectorCard({
   };
 
   const title = cli?.displayName || card.key;
+  if (silent) return null;
   const mark = cli?.type === 'bot.connector.secret_env/v1' ? 'key' : cli ? 'terminal' : 'plug';
   const disabled = Boolean(busy);
   const openLabel = opened ? labels.connectorReopenLogin : labels.connectorOpenLogin;

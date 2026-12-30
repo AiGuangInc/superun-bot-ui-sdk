@@ -1,3 +1,5 @@
+import { authorizeSuperun, projectSessionFromKey } from './superun-auth.js';
+import type { SuperunAuthorizationOptions, SuperunAuthorizationResult } from './superun-auth.js';
 import { BotSdkError } from './errors.js';
 import { createDesktopView, type DesktopAccessResponse, type DesktopControlResponse } from './desktop.js';
 import { assertSignedOssUrl, fetchSignedOssFile, uploadToOss, type OssUploadAuthorization } from './oss-upload.js';
@@ -78,7 +80,9 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
   const store = (botId: string, id: string) => `${bot(botId)}/memory-stores/${segment(id)}`;
   const memory = (botId: string, storeId: string, id: string) => `${store(botId, storeId)}/memories/${segment(id)}`;
   const file = (botId: string, id: string) => `${bot(botId)}/files/${segment(id)}`;
-  const connector = (botId: string, cid: string, key: string) => `${conversation(botId, cid)}/connectors/${segment(key)}`;
+  const grantPath = (id: string, cid?: string) => cid === undefined ? bot(id) : conversation(id, cid);
+  const connector = (botId: string, cid: string | undefined, key: string) =>
+    `${grantPath(botId, cid)}/connectors/${segment(key)}`;
   const computer = (botId: string, id: string) => `${bot(botId)}/cloud-computers/${segment(id)}`;
   function fileForm({ file, filename }: { file: Blob; filename?: string }) {
     const form = new FormData();
@@ -275,8 +279,24 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
       opts?.signal,
     );
   }
-  return {
+  const transport = {
     ...conversations,
+    async ensureSuperunAuthorization(input: SuperunAuthorizationOptions): Promise<SuperunAuthorizationResult> {
+      // Only the identity exchange uses the project key. A browser transport is already scoped.
+      if (!input.identityId) return authorizeSuperun(transport, input);
+      const headers = new Headers(typeof options.headers === 'function' ? await options.headers() : options.headers);
+      const projectSessionId = input.projectSessionId ?? projectSessionFromKey(headers.get('Authorization'));
+      if (!projectSessionId && !input.connectorKey) return { status: 'authorization_required', reason: 'project_required' };
+      const issuer = createBotHttpTransport({ ...options, headers });
+      const token = await issuer.issueIdentityKey(input.identityId, { signal: input.signal });
+      if (!token.key?.startsWith('bot_ik_') || token.identityId !== input.identityId) {
+        throw new BotSdkError('Invalid temporary key', { operation: 'issueIdentityKey' });
+      }
+      const scoped = createBotHttpTransport({
+        baseUrl: base, fetch: fetcher, credentials: 'omit', headers: { Authorization: 'Bearer ' + token.key },
+      });
+      return authorizeSuperun(scoped, { ...input, projectSessionId });
+    },
     async openDesktop(botId: string, conversationId: string, opts?: ConversationRequestOptions) {
       const path = conversation(botId, conversationId) + '/desktop';
       const group = groupQuery(opts);
@@ -373,12 +393,14 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
       json<void>(memory(botId, storeId, id), 'deleteMemory', 'DELETE', opts),
     listConnections: (botId: string, opts?: RequestOptions) =>
       json<BotPage<string>>(`${bot(botId)}/connections`, 'listConnections', 'GET', opts),
-    authorizeConnector: (botId: string, cid: string, key: string, opts?: RequestOptions) =>
-      json<{ authorization: BotConnectorAuthorization }>(`${connector(botId, cid, key)}/authorize`, 'authorizeConnector', 'POST', opts),
-    completeConnectorAuthorization: (botId: string, cid: string, attemptToken: string, opts?: RequestOptions) =>
-      json<BotConnectorStatus>(`${conversation(botId, cid)}/oauth-result`, 'completeConnectorAuthorization', 'POST', opts, { attemptToken }),
-    getConnectorStatus: (botId: string, cid: string, key: string, opts?: RequestOptions) =>
-      json<BotConnectorStatus>(connector(botId, cid, key), 'getConnectorStatus', 'GET', opts),
+    authorizeConnector: (botId: string, cid: string | undefined, key: string, opts?: ConversationRequestOptions) =>
+      json<{ authorization: BotConnectorAuthorization }>(`${connector(botId, cid, key)}/authorize` + groupQuery(opts),
+        'authorizeConnector', 'POST', opts),
+    completeConnectorAuthorization: (botId: string, cid: string | undefined, attemptToken: string, opts?: ConversationRequestOptions) =>
+      json<BotConnectorStatus>(`${grantPath(botId, cid)}/oauth-result` + groupQuery(opts),
+        'completeConnectorAuthorization', 'POST', opts, { attemptToken }),
+    getConnectorStatus: (botId: string, cid: string | undefined, key: string, opts?: ConversationRequestOptions) =>
+      json<BotConnectorStatus>(connector(botId, cid, key) + groupQuery(opts), 'getConnectorStatus', 'GET', opts),
     selectConnectorVault: (botId: string, cid: string, key: string, vaultId: string, opts?: RequestOptions) =>
       json<void>(`${connector(botId, cid, key)}/select`, 'selectConnectorVault', 'POST', opts, { vaultId }),
     unlinkConnection: (botId: string, vaultId: string, opts?: RequestOptions) =>
@@ -396,6 +418,7 @@ export function createBotHttpTransport(options: BotHttpTransportOptions) {
     deleteCloudComputer: (botId: string, id: string, opts?: RequestOptions) =>
       json<{ sandboxId: string; deleted: boolean }>(computer(botId, id), 'deleteCloudComputer', 'DELETE', opts),
   };
+  return transport;
 }
 
 export type BotHttpTransport = ReturnType<typeof createBotHttpTransport>;

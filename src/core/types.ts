@@ -278,6 +278,8 @@ export interface BotConnectorStatus {
   status: string;
   key?: string;
   vaultId?: string;
+  /** A mounted public app can report connected without an authenticated account. */
+  authStatus?: 'valid' | 'invalid' | 'not_logged_in' | 'unknown';
   /** Machine-readable hint such as `verification_code_required` or `login_code_rejected`. */
   reason?: string;
   /** Human-readable server diagnostic, safe to show next to the card. */
@@ -363,6 +365,8 @@ export interface BotEventConnection {
 }
 
 export interface BotConnectorCard {
+  /** Supplied by the live stream, never by history or cached actions. */
+  liveTarget?: { botId: string; conversationId: string; groupId?: string };
   id: string;
   key: string;
   status: string;
@@ -371,6 +375,8 @@ export interface BotConnectorCard {
 }
 
 export interface BotTransport {
+  ensureSuperunAuthorization?(options: import('./superun-auth.js').SuperunAuthorizationOptions):
+    Promise<import('./superun-auth.js').SuperunAuthorizationResult>;
   openDesktop?(botId: string, conversationId: string, options?: ConversationRequestOptions): Promise<BotDesktopView>;
   getFileDownloadUrl?(fileId: string, options?: BotFileDownloadUrlOptions): Promise<BotFileDownloadUrl>;
   fetchSignedFile?(url: string, options?: RequestOptions): Promise<Blob>;
